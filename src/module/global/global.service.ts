@@ -30,6 +30,8 @@ import AppResource from '../app/resource/resource.model';
 import AppResourceRole from '../app/resource.role/resource.role.model';
 import JenisGuru from '../app/jenis.guru/jenis.guru.model';
 import JadwalPelajaran from '../app/jadwal.pelajaran/jadwal.pelajaran.model';
+import JamPelajaran from '../app/jam.pelajaran/jam.pelajaran.model';
+import TahunAjaran from '../app/tahun.ajaran/tahun.ajaran.model';
 import { TIMEZONE } from '../../utils/constant';
 import JamKerjaPegawai from '../app/pegawai.jam.kerja/pegawai.jam.kerja.model';
 import * as fs from 'fs';
@@ -557,6 +559,10 @@ export default class Service {
       }),
       (async () => {
         const conn = await rawQuery.getConnection();
+        const todayStr = moment().tz(TIMEZONE).format('YYYY-MM-DD');
+        const nowTimeStr = moment().tz(TIMEZONE).format('HH:mm:ss');
+        const clampedEnd = endD > todayStr ? todayStr : endD;
+
         const idCabangFilter = userContext?.id_cabang
           ? 'AND jik.id_cabang = :id_cabang'
           : '';
@@ -573,16 +579,22 @@ export default class Service {
           )::date AS tanggal
         ),
         jadwal AS (
-            SELECT
+            SELECT DISTINCT ON (t.tanggal, jik.kode_slot, jik.id_petugas)
                 t.tanggal,
+                jik.id_jadwal,
                 jik.id_petugas,
-                jik.kode_slot
+                jik.kode_slot,
+                msw.jam_mulai,
+                msw.jam_selesai
             FROM tanggal t
             JOIN jadwal_inspeksi_kebersihan jik
               ON jik.hari = EXTRACT(ISODOW FROM t.tanggal)
             JOIN pegawai p
               ON p.id_pegawai = jik.id_petugas
+            LEFT JOIN master_slot_waktu msw
+              ON msw.kode_slot = jik.kode_slot
             WHERE jik.is_active = true
+              AND p.deleted_at IS NULL
               ${idCabangFilter}
         )
         SELECT
@@ -592,16 +604,36 @@ export default class Service {
         FROM jadwal j
         LEFT JOIN kebersihan_inspeksi ki
               ON ki.tanggal = j.tanggal
-              AND ki.kode_slot::text = j.kode_slot::text
               AND ki.id_petugas = j.id_petugas
               ${idCabangKiFilter}
+              AND (
+                ki.id_jadwal = j.id_jadwal
+                OR ki.kode_slot::text = j.kode_slot::text
+                OR (
+                  j.jam_mulai IS NOT NULL
+                  AND j.jam_selesai IS NOT NULL
+                  AND ki.waktu IS NOT NULL
+                  AND (
+                    (j.jam_mulai <= j.jam_selesai AND ki.waktu BETWEEN j.jam_mulai AND j.jam_selesai)
+                    OR (j.jam_mulai > j.jam_selesai AND (ki.waktu >= j.jam_mulai OR ki.waktu <= j.jam_selesai))
+                  )
+                )
+              )
+        WHERE (
+          j.tanggal < DATE :today
+          OR ki.id_inspeksi IS NOT NULL
+          OR j.jam_selesai IS NULL
+          OR (j.jam_mulai <= j.jam_selesai AND TIME :nowtime >= j.jam_selesai)
+        )
         `;
 
         const [rows]: any = await conn.query(summaryQuery, {
           type: QueryTypes.SELECT,
           replacements: {
             startperiod: startD,
-            endperiod: endD,
+            endperiod: clampedEnd,
+            today: todayStr,
+            nowtime: nowTimeStr,
             ...(userContext?.id_cabang
               ? { id_cabang: userContext.id_cabang }
               : {}),
@@ -2152,6 +2184,10 @@ export default class Service {
         }),
         (async () => {
           const conn = await rawQuery.getConnection();
+          const todayStr = moment().tz(TIMEZONE).format('YYYY-MM-DD');
+          const nowTimeStr = moment().tz(TIMEZONE).format('HH:mm:ss');
+          const clampedEnd = endD > todayStr ? todayStr : endD;
+
           const idCabangFilter = id_cabang
             ? 'AND jik.id_cabang = :id_cabang'
             : '';
@@ -2168,16 +2204,22 @@ export default class Service {
           )::date AS tanggal
         ),
         jadwal AS (
-            SELECT
+            SELECT DISTINCT ON (t.tanggal, jik.kode_slot, jik.id_petugas)
                 t.tanggal,
+                jik.id_jadwal,
                 jik.id_petugas,
-                jik.kode_slot
+                jik.kode_slot,
+                msw.jam_mulai,
+                msw.jam_selesai
             FROM tanggal t
             JOIN jadwal_inspeksi_kebersihan jik
               ON jik.hari = EXTRACT(ISODOW FROM t.tanggal)
             JOIN pegawai p
               ON p.id_pegawai = jik.id_petugas
+            LEFT JOIN master_slot_waktu msw
+              ON msw.kode_slot = jik.kode_slot
             WHERE jik.is_active = true
+              AND p.deleted_at IS NULL
               ${idCabangFilter}
         )
         SELECT
@@ -2187,16 +2229,36 @@ export default class Service {
         FROM jadwal j
         LEFT JOIN kebersihan_inspeksi ki
               ON ki.tanggal = j.tanggal
-              AND ki.kode_slot::text = j.kode_slot::text
               AND ki.id_petugas = j.id_petugas
               ${idCabangKiFilter}
+              AND (
+                ki.id_jadwal = j.id_jadwal
+                OR ki.kode_slot::text = j.kode_slot::text
+                OR (
+                  j.jam_mulai IS NOT NULL
+                  AND j.jam_selesai IS NOT NULL
+                  AND ki.waktu IS NOT NULL
+                  AND (
+                    (j.jam_mulai <= j.jam_selesai AND ki.waktu BETWEEN j.jam_mulai AND j.jam_selesai)
+                    OR (j.jam_mulai > j.jam_selesai AND (ki.waktu >= j.jam_mulai OR ki.waktu <= j.jam_selesai))
+                  )
+                )
+              )
+        WHERE (
+          j.tanggal < DATE :today
+          OR ki.id_inspeksi IS NOT NULL
+          OR j.jam_selesai IS NULL
+          OR (j.jam_mulai <= j.jam_selesai AND TIME :nowtime >= j.jam_selesai)
+        )
         `;
 
           const [rows]: any = await conn.query(summaryQuery, {
             type: QueryTypes.SELECT,
             replacements: {
               startperiod: startD,
-              endperiod: endD,
+              endperiod: clampedEnd,
+              today: todayStr,
+              nowtime: nowTimeStr,
               ...{ id_cabang: id_cabang },
             },
           });
@@ -2747,15 +2809,64 @@ export default class Service {
   public async rekonsiliasiJurnalKelas(limit?: number) {
     const startTime = Date.now();
 
+    const parseTimeToSeconds = (timeVal?: string | null): number | null => {
+      if (!timeVal) return null;
+      const parts = String(timeVal).trim().split(':').map(Number);
+      if (parts.length < 2 || parts.some((n) => Number.isNaN(n))) return null;
+      const [h, m, s = 0] = parts;
+      return h * 3600 + m * 60 + s;
+    };
+
+    const activeTa = await TahunAjaran.findOne({
+      where: { status: 'Aktif' },
+      raw: true,
+    });
+
+    const jadwalWhere: any = {
+      status: 'Aktif',
+      ...(activeTa?.id_tahunajaran
+        ? { id_tahunajaran: activeTa.id_tahunajaran }
+        : {}),
+      [Op.and]: [
+        {
+          [Op.or]: [
+            { '$kelas_formal.status$': 'Aktif' },
+            { '$kelas_mda.status$': 'Aktif' },
+          ],
+        },
+      ],
+    };
+
     const [
-      allJadwals,
+      allJadwalsRaw,
+      allJamPelajarans,
       allJenisGurus,
       allResources,
       allResourceRoles,
       totalUnlinkedInDb,
       unlinkedJurnals,
     ] = await Promise.all([
-      JadwalPelajaran.findAll({ where: { status: 'Aktif' }, raw: true }),
+      JadwalPelajaran.findAll({
+        where: jadwalWhere,
+        include: [
+          {
+            model: KelasFormal,
+            as: 'kelas_formal',
+            required: false,
+            attributes: ['id_kelas', 'status'],
+          },
+          {
+            model: KelasMda,
+            as: 'kelas_mda',
+            required: false,
+            attributes: ['id_kelas_mda', 'status'],
+          },
+        ],
+      }),
+      JamPelajaran.findAll({
+        attributes: ['id_jampel', 'mulai', 'selesai'],
+        raw: true,
+      }),
       JenisGuru.findAll({ raw: true }),
       AppResource.findAll({
         attributes: ['resource_id', 'id_eksternal', 'status'],
@@ -2772,38 +2883,74 @@ export default class Service {
       }),
     ]);
 
-    // Build fast in-memory lookup maps
-    const resourceToPegawai = new Map<string, string>();
+    const allJadwals = allJadwalsRaw.map((j: any) =>
+      j.toJSON ? j.toJSON() : j
+    );
+
+    const jampelMap = new Map<
+      string,
+      { mulaiSec: number | null; selesaiSec: number | null }
+    >();
+    for (const jp of allJamPelajarans as any[]) {
+      jampelMap.set(jp.id_jampel, {
+        mulaiSec: parseTimeToSeconds(jp.mulai),
+        selesaiSec: parseTimeToSeconds(jp.selesai),
+      });
+    }
+
+    // Build 1-to-Many lookup maps (mendukung 1 akun resource dengan banyak id_pegawai)
+    const resourceToPegawais = new Map<string, Set<string>>();
+    const resourcePrimaryPegawai = new Map<string, string>();
     const pegawaiToActiveResource = new Map<string, string>();
 
-    // 1. Map from AppResourceRole (multi-pegawai system)
-    for (const rr of allResourceRoles) {
+    const addResourcePegawai = (
+      resourceId?: string | null,
+      pegawaiId?: string | null
+    ) => {
+      if (!resourceId || !pegawaiId) return;
+      if (!resourceToPegawais.has(resourceId)) {
+        resourceToPegawais.set(resourceId, new Set<string>());
+      }
+      resourceToPegawais.get(resourceId)!.add(pegawaiId);
+    };
+
+    const activeResourceIds = new Set(
+      (allResources as any[])
+        .filter((r) => r.status === 'A')
+        .map((r) => r.resource_id)
+    );
+
+    // 1. Map dari AppResourceRole (multi-pegawai system)
+    for (const rr of allResourceRoles as any[]) {
       if (rr.id_pegawai) {
-        resourceToPegawai.set(rr.resource_id, rr.id_pegawai);
-        if (rr.status === 'ACTIVE' && !pegawaiToActiveResource.has(rr.id_pegawai)) {
+        addResourcePegawai(rr.resource_id, rr.id_pegawai);
+        if (
+          rr.status === 'ACTIVE' &&
+          activeResourceIds.has(rr.resource_id) &&
+          !pegawaiToActiveResource.has(rr.id_pegawai)
+        ) {
           pegawaiToActiveResource.set(rr.id_pegawai, rr.resource_id);
         }
       }
     }
 
-    // 2. Map from AppResource (legacy 1-to-1 system)
-    for (const r of allResources) {
+    // 2. Map dari AppResource (legacy 1-to-1 id_eksternal)
+    for (const r of allResources as any[]) {
       if (r.id_eksternal) {
-        if (!resourceToPegawai.has(r.resource_id)) {
-          resourceToPegawai.set(r.resource_id, r.id_eksternal);
-        }
+        addResourcePegawai(r.resource_id, r.id_eksternal);
+        resourcePrimaryPegawai.set(r.resource_id, r.id_eksternal);
         if (r.status === 'A' && !pegawaiToActiveResource.has(r.id_eksternal)) {
           pegawaiToActiveResource.set(r.id_eksternal, r.resource_id);
         }
       }
     }
 
-    // Reconcile id_petugas on all jurnal_kelas that point to inactive app_resource (status = 'D')
+    // Reconcile id_petugas pada jurnal_kelas yang masih menunjuk ke app_resource nonaktif (status = 'D')
     let totalPetugasReconciled = 0;
     try {
-      const inactiveResourceIds = allResources
-        .filter((r: any) => r.status === 'D')
-        .map((r: any) => r.resource_id);
+      const inactiveResourceIds = (allResources as any[])
+        .filter((r) => r.status === 'D')
+        .map((r) => r.resource_id);
 
       if (inactiveResourceIds.length > 0) {
         const jurnalsWithInactivePetugas = await JurnalKelas.findAll({
@@ -2813,12 +2960,17 @@ export default class Service {
         });
 
         for (const j of jurnalsWithInactivePetugas) {
-          const pId = resourceToPegawai.get(j.id_petugas);
-          if (pId) {
+          const primaryPegawaiId = resourcePrimaryPegawai.get(j.id_petugas);
+          const candidatePegawais = primaryPegawaiId
+            ? [primaryPegawaiId]
+            : Array.from(resourceToPegawais.get(j.id_petugas) || []);
+
+          for (const pId of candidatePegawais) {
             const activeResourceId = pegawaiToActiveResource.get(pId);
             if (activeResourceId && activeResourceId !== j.id_petugas) {
               await j.update({ id_petugas: activeResourceId });
               totalPetugasReconciled += 1;
+              break;
             }
           }
         }
@@ -2827,23 +2979,122 @@ export default class Service {
       console.error('Error reconciling inactive id_petugas:', petugasErr);
     }
 
+    const gmapelToGuru = new Map<string, string>();
     const guruToGmapels = new Map<string, string[]>();
-    for (const g of allJenisGurus) {
+    for (const g of allJenisGurus as any[]) {
       if (g.id_guru) {
+        gmapelToGuru.set(g.id_jenisguru, g.id_guru);
         const arr = guruToGmapels.get(g.id_guru) || [];
         arr.push(g.id_jenisguru);
         guruToGmapels.set(g.id_guru, arr);
       }
     }
 
+    const jadwalById = new Map<string, any>();
+    const classHariMap = new Map<string, any[]>();
     const directMap = new Map<string, any>(); // key: class_jam_hari
     const teacherClassMap = new Map<string, any>(); // key: class_gmapel_hari
     const teacherJamMap = new Map<string, any>(); // key: jam_gmapel_hari
 
     for (const j of allJadwals) {
-      directMap.set(`${j.id_kelas}_${j.id_jam_pelajaran}_${j.hari}`, j);
-      teacherClassMap.set(`${j.id_kelas}_${j.id_gmapel}_${j.hari}`, j);
-      teacherJamMap.set(`${j.id_jam_pelajaran}_${j.id_gmapel}_${j.hari}`, j);
+      const jpTime = jampelMap.get(j.id_jam_pelajaran);
+      const enriched = {
+        ...j,
+        id_guru: gmapelToGuru.get(j.id_gmapel) || null,
+        mulaiSec: jpTime?.mulaiSec ?? null,
+        selesaiSec: jpTime?.selesaiSec ?? null,
+      };
+      jadwalById.set(j.id_jadwal, enriched);
+
+      const classHariKey = `${j.id_kelas}_${j.hari}`;
+      if (!classHariMap.has(classHariKey)) {
+        classHariMap.set(classHariKey, []);
+      }
+      classHariMap.get(classHariKey)!.push(enriched);
+
+      directMap.set(`${j.id_kelas}_${j.id_jam_pelajaran}_${j.hari}`, enriched);
+      teacherClassMap.set(`${j.id_kelas}_${j.id_gmapel}_${j.hari}`, enriched);
+      teacherJamMap.set(
+        `${j.id_jam_pelajaran}_${j.id_gmapel}_${j.hari}`,
+        enriched
+      );
+    }
+
+    // Koreksi jurnal yang sebelumnya salah tertaut ke guru lain di kelas yang sama
+    // padahal petugas memiliki jadwal mengajar sendiri pada jam_mulai tersebut
+    let totalMislinkedRepaired = 0;
+    try {
+      const linkedJurnals = await JurnalKelas.findAll({
+        where: {
+          id_jadwal: { [Op.ne]: null },
+        },
+        ...(limit && limit > 0 ? { limit } : {}),
+      });
+
+      for (const jurnal of linkedJurnals) {
+        if (!jurnal.id_jadwal || !jurnal.id_lokasi || !jurnal.jam_mulai)
+          continue;
+
+        const currentJadwal = jadwalById.get(jurnal.id_jadwal);
+        if (!currentJadwal) continue;
+
+        const petugasPegawais =
+          resourceToPegawais.get(jurnal.id_petugas) ||
+          new Set<string>([jurnal.id_petugas]);
+
+        // Jika sudah milik guru ini sendiri, lewati
+        if (
+          currentJadwal.id_guru &&
+          petugasPegawais.has(currentJadwal.id_guru)
+        ) {
+          continue;
+        }
+
+        const jmSec = parseTimeToSeconds(jurnal.jam_mulai);
+        if (jmSec === null) continue;
+
+        // Hanya koreksi bila jam_mulai berada di luar rentang jadwal yang sedang tertaut
+        const isOutsideCurrentJadwal =
+          currentJadwal.mulaiSec !== null &&
+          currentJadwal.selesaiSec !== null &&
+          (jmSec < currentJadwal.mulaiSec - 300 ||
+            jmSec > currentJadwal.selesaiSec);
+
+        if (!isOutsideCurrentJadwal) continue;
+
+        const hari = helper.getHari(jurnal.tanggal);
+        const classSchedules =
+          classHariMap.get(`${jurnal.id_lokasi}_${hari}`) || [];
+
+        const ownMatchingJadwal = classSchedules.find(
+          (cs) =>
+            cs.id_guru &&
+            petugasPegawais.has(cs.id_guru) &&
+            cs.mulaiSec !== null &&
+            cs.selesaiSec !== null &&
+            jmSec >= cs.mulaiSec - 300 &&
+            jmSec <= cs.selesaiSec
+        );
+
+        if (
+          ownMatchingJadwal &&
+          ownMatchingJadwal.id_jadwal !== jurnal.id_jadwal
+        ) {
+          await jurnal.update({
+            id_jadwal: ownMatchingJadwal.id_jadwal,
+            id_jam_pelajaran: ownMatchingJadwal.id_jam_pelajaran,
+          });
+          try {
+            await AbsenKelasSantri.update(
+              { id_jam_pelajaran: ownMatchingJadwal.id_jam_pelajaran },
+              { where: { id_jurnal: jurnal.id_jurnal } }
+            );
+          } catch {}
+          totalMislinkedRepaired += 1;
+        }
+      }
+    } catch (repairErr) {
+      console.error('Error repairing mislinked jurnal_kelas:', repairErr);
     }
 
     let totalDirectMatch = 0;
@@ -2854,49 +3105,102 @@ export default class Service {
 
     for (const jurnal of unlinkedJurnals) {
       const hari = helper.getHari(jurnal.tanggal);
+      const jmSec = parseTimeToSeconds(jurnal.jam_mulai);
+      const petugasPegawais =
+        resourceToPegawais.get(jurnal.id_petugas) ||
+        new Set<string>([jurnal.id_petugas]);
 
-      // 1. Direct match: id_lokasi + id_jam_pelajaran + hari
-      let matchedJadwal = directMap.get(
-        `${jurnal.id_lokasi}_${jurnal.id_jam_pelajaran}_${hari}`
+      const gmapelIds: string[] = [];
+      for (const pId of petugasPegawais) {
+        const list = guruToGmapels.get(pId) || [];
+        for (const gm of list) {
+          if (!gmapelIds.includes(gm)) gmapelIds.push(gm);
+        }
+      }
+
+      const classSchedules = jurnal.id_lokasi
+        ? classHariMap.get(`${jurnal.id_lokasi}_${hari}`) || []
+        : [];
+
+      // 1. Exact match pada jadwal milik guru petugas sendiri (kelas + jam_pelajaran + hari)
+      const ownExact = classSchedules.find(
+        (cs) =>
+          cs.id_jam_pelajaran === jurnal.id_jam_pelajaran &&
+          cs.id_guru &&
+          petugasPegawais.has(cs.id_guru)
       );
-
-      if (matchedJadwal) {
-        await jurnal.update({ id_jadwal: matchedJadwal.id_jadwal });
+      if (ownExact) {
+        await jurnal.update({ id_jadwal: ownExact.id_jadwal });
         totalDirectMatch += 1;
         continue;
       }
 
-      // 2. Resolve teacher pegawai ID
-      const idPegawai =
-        resourceToPegawai.get(jurnal.id_petugas) || jurnal.id_petugas;
-      const gmapelIds = guruToGmapels.get(idPegawai) || [];
+      // 2. Match berdasarkan jadwal milik guru petugas sendiri di kelas & hari yang sama (mis. JAM01 vs JAM03FULL)
+      const ownClassCandidates = classSchedules.filter(
+        (cs) => cs.id_guru && petugasPegawais.has(cs.id_guru)
+      );
+      if (ownClassCandidates.length > 0) {
+        const foundOwnByTime =
+          ownClassCandidates.find(
+            (cs) =>
+              jmSec !== null &&
+              cs.mulaiSec !== null &&
+              cs.selesaiSec !== null &&
+              jmSec >= cs.mulaiSec - 900 &&
+              jmSec <= cs.selesaiSec + 300
+          ) || ownClassCandidates[0];
 
-      // 3. Match by Teacher + Class + Hari
-      if (gmapelIds.length > 0) {
-        let foundByTeacherClass: any = null;
-        for (const g of gmapelIds) {
-          foundByTeacherClass = teacherClassMap.get(
-            `${jurnal.id_lokasi}_${g}_${hari}`
-          );
-          if (foundByTeacherClass) break;
-        }
-
-        if (foundByTeacherClass) {
+        if (foundOwnByTime) {
           await jurnal.update({
-            id_jadwal: foundByTeacherClass.id_jadwal,
-            id_jam_pelajaran: foundByTeacherClass.id_jam_pelajaran,
+            id_jadwal: foundOwnByTime.id_jadwal,
+            id_jam_pelajaran: foundOwnByTime.id_jam_pelajaran,
           });
           try {
             await AbsenKelasSantri.update(
-              { id_jam_pelajaran: foundByTeacherClass.id_jam_pelajaran },
+              { id_jam_pelajaran: foundOwnByTime.id_jam_pelajaran },
               { where: { id_jurnal: jurnal.id_jurnal } }
             );
           } catch {}
           totalTeacherClassMatch += 1;
           continue;
         }
+      }
 
-        // Match by Teacher + Jam + Hari
+      // 3. Guru pengganti: petugas tidak punya jadwal di kelas ini pada hari tersebut -> cocokkan ke jadwal kelas
+      const subExact = directMap.get(
+        `${jurnal.id_lokasi}_${jurnal.id_jam_pelajaran}_${hari}`
+      );
+      if (subExact) {
+        await jurnal.update({ id_jadwal: subExact.id_jadwal });
+        totalDirectMatch += 1;
+        continue;
+      }
+
+      const subByTime = classSchedules.find(
+        (cs) =>
+          jmSec !== null &&
+          cs.mulaiSec !== null &&
+          cs.selesaiSec !== null &&
+          jmSec >= cs.mulaiSec - 600 &&
+          jmSec <= cs.selesaiSec
+      );
+      if (subByTime) {
+        await jurnal.update({
+          id_jadwal: subByTime.id_jadwal,
+          id_jam_pelajaran: subByTime.id_jam_pelajaran,
+        });
+        try {
+          await AbsenKelasSantri.update(
+            { id_jam_pelajaran: subByTime.id_jam_pelajaran },
+            { where: { id_jurnal: jurnal.id_jurnal } }
+          );
+        } catch {}
+        totalDirectMatch += 1;
+        continue;
+      }
+
+      // 4. Match berdasarkan Teacher (semua role pegawai) + Jam + Hari
+      if (gmapelIds.length > 0) {
         let foundByTeacherJam: any = null;
         for (const g of gmapelIds) {
           foundByTeacherJam = teacherJamMap.get(
@@ -2921,7 +3225,7 @@ export default class Service {
         }
       }
 
-      // 4. Match by Santri Class Placement
+      // 5. Match berdasarkan Penempatan Kelas Santri pada absensi jurnal tersebut
       const absens = await AbsenKelasSantri.findAll({
         where: { id_jurnal: jurnal.id_jurnal, is_deleted: false },
         attributes: ['id_santri'],
@@ -2958,10 +3262,20 @@ export default class Service {
               );
               if (foundCandidateJadwal) break;
             }
-          } else {
-            foundCandidateJadwal = directMap.get(
-              `${candidateId}_${jurnal.id_jam_pelajaran}_${hari}`
-            );
+          }
+          if (!foundCandidateJadwal) {
+            foundCandidateJadwal =
+              directMap.get(
+                `${candidateId}_${jurnal.id_jam_pelajaran}_${hari}`
+              ) ||
+              (classHariMap.get(`${candidateId}_${hari}`) || []).find(
+                (cs) =>
+                  jmSec !== null &&
+                  cs.mulaiSec !== null &&
+                  cs.selesaiSec !== null &&
+                  jmSec >= cs.mulaiSec - 600 &&
+                  jmSec <= cs.selesaiSec
+              );
           }
 
           if (foundCandidateJadwal) {
@@ -3003,6 +3317,7 @@ export default class Service {
       total_teacher_class_match: totalTeacherClassMatch,
       total_teacher_jam_match: totalTeacherJamMatch,
       total_santri_placement_match: totalSantriPlacementMatch,
+      total_mislinked_repaired: totalMislinkedRepaired,
       total_petugas_reconciled: totalPetugasReconciled,
       total_unresolved: totalUnresolved,
       elapsed_ms: Date.now() - startTime,
