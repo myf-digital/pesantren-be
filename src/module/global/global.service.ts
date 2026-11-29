@@ -2945,35 +2945,58 @@ export default class Service {
       }
     }
 
-    // Reconcile id_petugas pada jurnal_kelas yang masih menunjuk ke app_resource nonaktif (status = 'D')
+    const conn = await rawQuery.getConnection();
+
+    const chunkArray = <T>(items: T[], size: number): T[][] => {
+      const chunks: T[][] = [];
+      for (let i = 0; i < items.length; i += size) {
+        chunks.push(items.slice(i, i + size));
+      }
+      return chunks;
+    };
+
+    // Reconcile id_petugas pada jurnal_kelas yang masih menunjuk ke app_resource nonaktif (status = 'D') secara bulk
     let totalPetugasReconciled = 0;
     try {
-      const inactiveResourceIds = (allResources as any[])
-        .filter((r) => r.status === 'D')
-        .map((r) => r.resource_id);
+      const inactiveToActiveMap = new Map<string, string>();
+      for (const r of allResources as any[]) {
+        if (r.status !== 'D') continue;
+        const primaryPegawaiId = resourcePrimaryPegawai.get(r.resource_id);
+        const candidatePegawais = primaryPegawaiId
+          ? [primaryPegawaiId]
+          : Array.from(resourceToPegawais.get(r.resource_id) || []);
 
-      if (inactiveResourceIds.length > 0) {
-        const jurnalsWithInactivePetugas = await JurnalKelas.findAll({
-          where: {
-            id_petugas: { [Op.in]: inactiveResourceIds },
-          },
-        });
-
-        for (const j of jurnalsWithInactivePetugas) {
-          const primaryPegawaiId = resourcePrimaryPegawai.get(j.id_petugas);
-          const candidatePegawais = primaryPegawaiId
-            ? [primaryPegawaiId]
-            : Array.from(resourceToPegawais.get(j.id_petugas) || []);
-
-          for (const pId of candidatePegawais) {
-            const activeResourceId = pegawaiToActiveResource.get(pId);
-            if (activeResourceId && activeResourceId !== j.id_petugas) {
-              await j.update({ id_petugas: activeResourceId });
-              totalPetugasReconciled += 1;
-              break;
-            }
+        for (const pId of candidatePegawais) {
+          const activeResourceId = pegawaiToActiveResource.get(pId);
+          if (activeResourceId && activeResourceId !== r.resource_id) {
+            inactiveToActiveMap.set(r.resource_id, activeResourceId);
+            break;
           }
         }
+      }
+
+      const petugasPairs = Array.from(inactiveToActiveMap.entries());
+      for (const batch of chunkArray(petugasPairs, 300)) {
+        const valuesPlaceholders = batch
+          .map((_, idx) => `(:old_${idx}, :new_${idx})`)
+          .join(', ');
+        const replacements: Record<string, string> = {};
+        batch.forEach(([oldId, newId], idx) => {
+          replacements[`old_${idx}`] = oldId;
+          replacements[`new_${idx}`] = newId;
+        });
+
+        const [, meta]: any = await conn.query(
+          `
+          UPDATE public.jurnal_kelas AS jk
+          SET id_petugas = v.new_petugas,
+              updated_at = NOW()
+          FROM (VALUES ${valuesPlaceholders}) AS v(old_petugas, new_petugas)
+          WHERE jk.id_petugas = v.old_petugas;
+          `,
+          { replacements }
+        );
+        totalPetugasReconciled += Number(meta?.rowCount || 0);
       }
     } catch (petugasErr) {
       console.error('Error reconciling inactive id_petugas:', petugasErr);
@@ -3020,6 +3043,16 @@ export default class Service {
       );
     }
 
+    interface JurnalUpdateItem {
+      id_jurnal: string;
+      id_jadwal: string;
+      id_lokasi: string;
+      id_jam_pelajaran: string;
+      syncAbsen: boolean;
+    }
+
+    const pendingJurnalUpdates: JurnalUpdateItem[] = [];
+
     // Koreksi jurnal yang sebelumnya salah tertaut ke guru lain di kelas yang sama
     // padahal petugas memiliki jadwal mengajar sendiri pada jam_mulai tersebut
     let totalMislinkedRepaired = 0;
@@ -3028,10 +3061,20 @@ export default class Service {
         where: {
           id_jadwal: { [Op.ne]: null },
         },
+        attributes: [
+          'id_jurnal',
+          'id_jadwal',
+          'id_petugas',
+          'id_lokasi',
+          'id_jam_pelajaran',
+          'tanggal',
+          'jam_mulai',
+        ],
+        raw: true,
         ...(limit && limit > 0 ? { limit } : {}),
       });
 
-      for (const jurnal of linkedJurnals) {
+      for (const jurnal of linkedJurnals as any[]) {
         if (!jurnal.id_jadwal || !jurnal.id_lokasi || !jurnal.jam_mulai)
           continue;
 
@@ -3042,7 +3085,6 @@ export default class Service {
           resourceToPegawais.get(jurnal.id_petugas) ||
           new Set<string>([jurnal.id_petugas]);
 
-        // Jika sudah milik guru ini sendiri, lewati
         if (
           currentJadwal.id_guru &&
           petugasPegawais.has(currentJadwal.id_guru)
@@ -3053,7 +3095,6 @@ export default class Service {
         const jmSec = parseTimeToSeconds(jurnal.jam_mulai);
         if (jmSec === null) continue;
 
-        // Hanya koreksi bila jam_mulai berada di luar rentang jadwal yang sedang tertaut
         const isOutsideCurrentJadwal =
           currentJadwal.mulaiSec !== null &&
           currentJadwal.selesaiSec !== null &&
@@ -3080,16 +3121,14 @@ export default class Service {
           ownMatchingJadwal &&
           ownMatchingJadwal.id_jadwal !== jurnal.id_jadwal
         ) {
-          await jurnal.update({
+          pendingJurnalUpdates.push({
+            id_jurnal: jurnal.id_jurnal,
             id_jadwal: ownMatchingJadwal.id_jadwal,
+            id_lokasi: jurnal.id_lokasi,
             id_jam_pelajaran: ownMatchingJadwal.id_jam_pelajaran,
+            syncAbsen:
+              ownMatchingJadwal.id_jam_pelajaran !== jurnal.id_jam_pelajaran,
           });
-          try {
-            await AbsenKelasSantri.update(
-              { id_jam_pelajaran: ownMatchingJadwal.id_jam_pelajaran },
-              { where: { id_jurnal: jurnal.id_jurnal } }
-            );
-          } catch {}
           totalMislinkedRepaired += 1;
         }
       }
@@ -3103,7 +3142,15 @@ export default class Service {
     let totalSantriPlacementMatch = 0;
     let totalUnresolved = 0;
 
-    for (const jurnal of unlinkedJurnals) {
+    const unresolvedStep5Candidates: Array<{
+      jurnal: any;
+      hari: string;
+      jmSec: number | null;
+      gmapelIds: string[];
+    }> = [];
+
+    for (const jurnalModel of unlinkedJurnals) {
+      const jurnal = jurnalModel.toJSON ? jurnalModel.toJSON() : jurnalModel;
       const hari = helper.getHari(jurnal.tanggal);
       const jmSec = parseTimeToSeconds(jurnal.jam_mulai);
       const petugasPegawais =
@@ -3130,7 +3177,13 @@ export default class Service {
           petugasPegawais.has(cs.id_guru)
       );
       if (ownExact) {
-        await jurnal.update({ id_jadwal: ownExact.id_jadwal });
+        pendingJurnalUpdates.push({
+          id_jurnal: jurnal.id_jurnal,
+          id_jadwal: ownExact.id_jadwal,
+          id_lokasi: jurnal.id_lokasi,
+          id_jam_pelajaran: jurnal.id_jam_pelajaran,
+          syncAbsen: false,
+        });
         totalDirectMatch += 1;
         continue;
       }
@@ -3151,16 +3204,14 @@ export default class Service {
           ) || ownClassCandidates[0];
 
         if (foundOwnByTime) {
-          await jurnal.update({
+          pendingJurnalUpdates.push({
+            id_jurnal: jurnal.id_jurnal,
             id_jadwal: foundOwnByTime.id_jadwal,
+            id_lokasi: jurnal.id_lokasi,
             id_jam_pelajaran: foundOwnByTime.id_jam_pelajaran,
+            syncAbsen:
+              foundOwnByTime.id_jam_pelajaran !== jurnal.id_jam_pelajaran,
           });
-          try {
-            await AbsenKelasSantri.update(
-              { id_jam_pelajaran: foundOwnByTime.id_jam_pelajaran },
-              { where: { id_jurnal: jurnal.id_jurnal } }
-            );
-          } catch {}
           totalTeacherClassMatch += 1;
           continue;
         }
@@ -3171,7 +3222,13 @@ export default class Service {
         `${jurnal.id_lokasi}_${jurnal.id_jam_pelajaran}_${hari}`
       );
       if (subExact) {
-        await jurnal.update({ id_jadwal: subExact.id_jadwal });
+        pendingJurnalUpdates.push({
+          id_jurnal: jurnal.id_jurnal,
+          id_jadwal: subExact.id_jadwal,
+          id_lokasi: jurnal.id_lokasi,
+          id_jam_pelajaran: jurnal.id_jam_pelajaran,
+          syncAbsen: false,
+        });
         totalDirectMatch += 1;
         continue;
       }
@@ -3185,16 +3242,13 @@ export default class Service {
           jmSec <= cs.selesaiSec
       );
       if (subByTime) {
-        await jurnal.update({
+        pendingJurnalUpdates.push({
+          id_jurnal: jurnal.id_jurnal,
           id_jadwal: subByTime.id_jadwal,
+          id_lokasi: jurnal.id_lokasi,
           id_jam_pelajaran: subByTime.id_jam_pelajaran,
+          syncAbsen: subByTime.id_jam_pelajaran !== jurnal.id_jam_pelajaran,
         });
-        try {
-          await AbsenKelasSantri.update(
-            { id_jam_pelajaran: subByTime.id_jam_pelajaran },
-            { where: { id_jurnal: jurnal.id_jurnal } }
-          );
-        } catch {}
         totalDirectMatch += 1;
         continue;
       }
@@ -3210,46 +3264,88 @@ export default class Service {
         }
 
         if (foundByTeacherJam) {
-          await jurnal.update({
+          pendingJurnalUpdates.push({
+            id_jurnal: jurnal.id_jurnal,
             id_jadwal: foundByTeacherJam.id_jadwal,
             id_lokasi: foundByTeacherJam.id_kelas,
+            id_jam_pelajaran: jurnal.id_jam_pelajaran,
+            syncAbsen: foundByTeacherJam.id_kelas !== jurnal.id_lokasi,
           });
-          try {
-            await AbsenKelasSantri.update(
-              { id_lokasi: foundByTeacherJam.id_kelas },
-              { where: { id_jurnal: jurnal.id_jurnal } }
-            );
-          } catch {}
           totalTeacherJamMatch += 1;
           continue;
         }
       }
 
-      // 5. Match berdasarkan Penempatan Kelas Santri pada absensi jurnal tersebut
-      const absens = await AbsenKelasSantri.findAll({
-        where: { id_jurnal: jurnal.id_jurnal, is_deleted: false },
-        attributes: ['id_santri'],
-        limit: 15,
-      });
+      // Kumpulkan kandidat Step 5 agar di-query secara bulk (tanpa N+1 query)
+      unresolvedStep5Candidates.push({ jurnal, hari, jmSec, gmapelIds });
+    }
 
-      const santriIds = Array.from(
-        new Set(absens.map((a: any) => a.id_santri).filter(Boolean))
+    // 5. Bulk lookup Penempatan Kelas Santri untuk sisa jurnal yang belum cocok
+    if (unresolvedStep5Candidates.length > 0) {
+      const step5JurnalIds = unresolvedStep5Candidates.map(
+        (c) => c.jurnal.id_jurnal
       );
 
-      if (santriIds.length > 0) {
-        const placements = await PenempatanKelasSantri.findAll({
+      const allStep5Absens = await AbsenKelasSantri.findAll({
+        where: {
+          id_jurnal: { [Op.in]: step5JurnalIds },
+          is_deleted: false,
+        },
+        attributes: ['id_jurnal', 'id_santri'],
+        raw: true,
+      });
+
+      const jurnalToSantriSet = new Map<string, Set<string>>();
+      const allStep5SantriIds = new Set<string>();
+      for (const ab of allStep5Absens as any[]) {
+        if (!ab.id_jurnal || !ab.id_santri) continue;
+        if (!jurnalToSantriSet.has(ab.id_jurnal)) {
+          jurnalToSantriSet.set(ab.id_jurnal, new Set<string>());
+        }
+        const sSet = jurnalToSantriSet.get(ab.id_jurnal)!;
+        if (sSet.size < 15) {
+          sSet.add(ab.id_santri);
+          allStep5SantriIds.add(ab.id_santri);
+        }
+      }
+
+      const santriToClasses = new Map<string, Set<string>>();
+      if (allStep5SantriIds.size > 0) {
+        const allPlacements = await PenempatanKelasSantri.findAll({
           where: {
-            id_santri: { [Op.in]: santriIds },
+            id_santri: { [Op.in]: Array.from(allStep5SantriIds) },
             status: 'Aktif',
           },
-          attributes: ['id_kelas_formal', 'id_kelas_mda'],
+          attributes: ['id_santri', 'id_kelas_formal', 'id_kelas_mda'],
+          raw: true,
         });
 
+        for (const p of allPlacements as any[]) {
+          if (!p.id_santri) continue;
+          if (!santriToClasses.has(p.id_santri)) {
+            santriToClasses.set(p.id_santri, new Set<string>());
+          }
+          const cSet = santriToClasses.get(p.id_santri)!;
+          if (p.id_kelas_formal) cSet.add(p.id_kelas_formal);
+          if (p.id_kelas_mda) cSet.add(p.id_kelas_mda);
+        }
+      }
+
+      for (const {
+        jurnal,
+        hari,
+        jmSec,
+        gmapelIds,
+      } of unresolvedStep5Candidates) {
+        const santriSet = jurnalToSantriSet.get(jurnal.id_jurnal);
         const candidateClassIds = new Set<string>();
-        for (const p of placements) {
-          const row = p.toJSON ? p.toJSON() : (p as any);
-          if (row.id_kelas_formal) candidateClassIds.add(row.id_kelas_formal);
-          if (row.id_kelas_mda) candidateClassIds.add(row.id_kelas_mda);
+        if (santriSet) {
+          for (const sId of santriSet) {
+            const cSet = santriToClasses.get(sId);
+            if (cSet) {
+              for (const cId of cSet) candidateClassIds.add(cId);
+            }
+          }
         }
 
         let matched = false;
@@ -3279,30 +3375,82 @@ export default class Service {
           }
 
           if (foundCandidateJadwal) {
-            await jurnal.update({
+            pendingJurnalUpdates.push({
+              id_jurnal: jurnal.id_jurnal,
               id_jadwal: foundCandidateJadwal.id_jadwal,
               id_lokasi: candidateId,
               id_jam_pelajaran: foundCandidateJadwal.id_jam_pelajaran,
+              syncAbsen: true,
             });
-            try {
-              await AbsenKelasSantri.update(
-                {
-                  id_lokasi: candidateId,
-                  id_jam_pelajaran: foundCandidateJadwal.id_jam_pelajaran,
-                },
-                { where: { id_jurnal: jurnal.id_jurnal } }
-              );
-            } catch {}
             totalSantriPlacementMatch += 1;
             matched = true;
             break;
           }
         }
 
-        if (matched) continue;
+        if (!matched) {
+          totalUnresolved += 1;
+        }
       }
+    }
 
-      totalUnresolved += 1;
+    // Eksekusi bulk UPDATE ke jurnal_kelas dan absen_kelas_santri dalam batch per 300 baris
+    for (const batch of chunkArray(pendingJurnalUpdates, 300)) {
+      const valuesPlaceholders = batch
+        .map((_, idx) => `(:jrn_${idx}, :jdw_${idx}, :lok_${idx}, :jmp_${idx})`)
+        .join(', ');
+      const replacements: Record<string, any> = {};
+      batch.forEach((item, idx) => {
+        replacements[`jrn_${idx}`] = item.id_jurnal;
+        replacements[`jdw_${idx}`] = item.id_jadwal;
+        replacements[`lok_${idx}`] = item.id_lokasi;
+        replacements[`jmp_${idx}`] = item.id_jam_pelajaran;
+      });
+
+      await conn.query(
+        `
+        UPDATE public.jurnal_kelas AS jk
+        SET id_jadwal = v.id_jadwal,
+            id_lokasi = COALESCE(v.id_lokasi, jk.id_lokasi),
+            id_jam_pelajaran = COALESCE(v.id_jam_pelajaran, jk.id_jam_pelajaran),
+            updated_at = NOW()
+        FROM (VALUES ${valuesPlaceholders}) AS v(id_jurnal, id_jadwal, id_lokasi, id_jam_pelajaran)
+        WHERE jk.id_jurnal = v.id_jurnal;
+        `,
+        { replacements }
+      );
+    }
+
+    const absenSyncUpdates = pendingJurnalUpdates.filter((u) => u.syncAbsen);
+    for (const batch of chunkArray(absenSyncUpdates, 300)) {
+      const valuesPlaceholders = batch
+        .map((_, idx) => `(:jrn_${idx}, :lok_${idx}, :jmp_${idx})`)
+        .join(', ');
+      const replacements: Record<string, any> = {};
+      batch.forEach((item, idx) => {
+        replacements[`jrn_${idx}`] = item.id_jurnal;
+        replacements[`lok_${idx}`] = item.id_lokasi;
+        replacements[`jmp_${idx}`] = item.id_jam_pelajaran;
+      });
+
+      try {
+        await conn.query(
+          `
+          UPDATE public.absen_kelas_santri AS aks
+          SET id_lokasi = COALESCE(v.id_lokasi, aks.id_lokasi),
+              id_jam_pelajaran = COALESCE(v.id_jam_pelajaran, aks.id_jam_pelajaran),
+              updated_at = NOW()
+          FROM (VALUES ${valuesPlaceholders}) AS v(id_jurnal, id_lokasi, id_jam_pelajaran)
+          WHERE aks.id_jurnal = v.id_jurnal;
+          `,
+          { replacements }
+        );
+      } catch (absenSyncErr) {
+        console.error(
+          'Error bulk syncing absen_kelas_santri during rekonsiliasi:',
+          absenSyncErr
+        );
+      }
     }
 
     return {
