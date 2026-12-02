@@ -139,6 +139,22 @@ export function initAbsenKelasSantri(sequelize: Sequelize) {
             deleted_at: null,
           },
         },
+        {
+          name: 'idx_absen_kelas_tanggal_lokasi',
+          fields: [{ name: 'tanggal', order: 'DESC' }, 'id_lokasi'],
+          where: {
+            is_deleted: false,
+            deleted_at: null,
+          },
+        },
+        {
+          name: 'idx_absen_kelas_id_jurnal',
+          fields: ['id_jurnal'],
+          where: {
+            is_deleted: false,
+            deleted_at: null,
+          },
+        },
       ],
     }
   );

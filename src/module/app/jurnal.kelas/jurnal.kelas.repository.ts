@@ -422,6 +422,14 @@ export default class Repository {
       ],
     });
 
+    const parseTimeToSeconds = (timeVal?: string | null): number | null => {
+      if (!timeVal) return null;
+      const parts = String(timeVal).trim().split(':').map(Number);
+      if (parts.length < 2 || parts.some((n) => Number.isNaN(n))) return null;
+      const [h, m, s = 0] = parts;
+      return h * 3600 + m * 60 + s;
+    };
+
     const teacherMap: { [key: string]: any } = {};
     const teacherScheduledSessions: {
       [key: string]: Array<{
@@ -429,8 +437,25 @@ export default class Repository {
         id_jadwal: string;
         id_jam_pelajaran: string;
         id_lokasi: string;
+        mulaiSec: number | null;
+        selesaiSec: number | null;
       }>;
     } = {};
+
+    interface ScheduledSlotInfo {
+      id_pegawai: string;
+      id_jadwal: string;
+      id_jam_pelajaran: string;
+      id_lokasi: string;
+      mulaiSec: number | null;
+      selesaiSec: number | null;
+    }
+
+    const jadwalInfoMap = new Map<string, ScheduledSlotInfo>();
+    const scheduledSessionSet = new Set<string>();
+    const classDateSessionsMap = new Map<string, ScheduledSlotInfo[]>();
+    const teacherDateSessionsMap = new Map<string, ScheduledSlotInfo[]>();
+    const allScheduledLokasiSet = new Set<string>();
 
     for (const j of jadwalList) {
       const row = j.toJSON ? j.toJSON() : j;
@@ -483,11 +508,27 @@ export default class Repository {
         row.kelas_formal?.id_kelas ||
         row.kelas_mda?.id_kelas_mda;
 
+      const mulaiSec = parseTimeToSeconds(row.jam_pelajaran?.mulai);
+      const selesaiSec = parseTimeToSeconds(row.jam_pelajaran?.selesai);
+
       const jamSelesai: string | undefined = row.jam_pelajaran?.selesai
         ? moment(row.jam_pelajaran.selesai, ['HH:mm:ss', 'HH:mm']).format(
             'HH:mm:ss'
           )
         : undefined;
+
+      const slotInfo: ScheduledSlotInfo = {
+        id_pegawai: pId,
+        id_jadwal: row.id_jadwal,
+        id_jam_pelajaran: row.id_jam_pelajaran,
+        id_lokasi: idLokasi,
+        mulaiSec,
+        selesaiSec,
+      };
+      jadwalInfoMap.set(row.id_jadwal, slotInfo);
+      if (idLokasi) {
+        allScheduledLokasiSet.add(idLokasi);
+      }
 
       for (const d of dates) {
         // Sesi hari ini yang belum selesai belum dihitung sebagai wajib hadir
@@ -501,23 +542,52 @@ export default class Repository {
           id_jadwal: row.id_jadwal,
           id_jam_pelajaran: row.id_jam_pelajaran,
           id_lokasi: idLokasi,
+          mulaiSec,
+          selesaiSec,
         });
+
+        scheduledSessionSet.add(`${pId}_${d}_${row.id_jadwal}`);
+
+        if (idLokasi) {
+          const classDateKey = `${d}_${idLokasi}`;
+          if (!classDateSessionsMap.has(classDateKey)) {
+            classDateSessionsMap.set(classDateKey, []);
+          }
+          classDateSessionsMap.get(classDateKey)!.push(slotInfo);
+        }
+
+        const teacherDateKey = `${pId}_${d}`;
+        if (!teacherDateSessionsMap.has(teacherDateKey)) {
+          teacherDateSessionsMap.set(teacherDateKey, []);
+        }
+        teacherDateSessionsMap.get(teacherDateKey)!.push(slotInfo);
       }
     }
 
     const teacherIds = Object.keys(teacherMap);
-    const teacherMinutes: Record<string, number> = {};
+    const teacherSeconds: Record<string, number> = {};
 
     if (teacherIds.length > 0) {
       try {
-        const resourceToPegawaiMap: Record<string, string> = {};
+        // Map 1-to-Many: satu akun resource bisa memiliki beberapa id_pegawai (multi-role)
+        const resourceToPegawaiSet = new Map<string, Set<string>>();
+        const addResourcePegawai = (
+          resourceId?: string | null,
+          pegawaiId?: string | null
+        ) => {
+          if (!resourceId || !pegawaiId) return;
+          if (!resourceToPegawaiSet.has(resourceId)) {
+            resourceToPegawaiSet.set(resourceId, new Set<string>());
+          }
+          resourceToPegawaiSet.get(resourceId)!.add(pegawaiId);
+        };
 
-        // 1. Direct mapping for cases where id_petugas stores id_pegawai
+        // 1. Direct mapping jika id_petugas langsung menyimpan id_pegawai
         for (const tId of teacherIds) {
-          resourceToPegawaiMap[tId] = tId;
+          addResourcePegawai(tId, tId);
         }
 
-        // 2. Fetch from AppResourceRole (multi pegawai mapping)
+        // 2. Fetch dari AppResourceRole (multi-pegawai mapping)
         const resourceRoles = await AppResourceRole.findAll({
           where: {
             id_pegawai: { [Op.in]: teacherIds },
@@ -528,12 +598,10 @@ export default class Repository {
 
         for (const rr of resourceRoles) {
           const r = rr as any;
-          if (r.resource_id && r.id_pegawai) {
-            resourceToPegawaiMap[r.resource_id] = r.id_pegawai;
-          }
+          addResourcePegawai(r.resource_id, r.id_pegawai);
         }
 
-        // 3. Fetch from AppResource (legacy id_eksternal mapping, include active and inactive)
+        // 3. Fetch dari AppResource (legacy id_eksternal mapping, aktif maupun nonaktif)
         const resources = await AppResource.findAll({
           where: {
             id_eksternal: { [Op.in]: teacherIds },
@@ -544,21 +612,44 @@ export default class Repository {
 
         for (const res of resources) {
           const r = res as any;
-          if (r.resource_id && r.id_eksternal) {
-            resourceToPegawaiMap[r.resource_id] = r.id_eksternal;
-          }
+          addResourcePegawai(r.resource_id, r.id_eksternal);
         }
 
-        const allResourceIds = Object.keys(resourceToPegawaiMap);
+        const allResourceIds = Array.from(resourceToPegawaiSet.keys());
+        const allScheduledJadwalIds = Array.from(jadwalInfoMap.keys());
+        const allScheduledLokasiIds = Array.from(allScheduledLokasiSet);
+
+        const jurnalOrConditions: any[] = [];
+        if (allScheduledJadwalIds.length > 0) {
+          // Menangkap seluruh jurnal yang tertaut ke jadwal guru ini,
+          // termasuk jurnal yang diinput oleh guru pengganti / akun multi-role
+          jurnalOrConditions.push({
+            id_jadwal: { [Op.in]: allScheduledJadwalIds },
+          });
+        }
+        if (allScheduledLokasiIds.length > 0) {
+          // Menangkap jurnal yang belum direkonsiliasi (id_jadwal IS NULL) di kelas terjadwal
+          jurnalOrConditions.push({
+            id_jadwal: null,
+            id_lokasi: { [Op.in]: allScheduledLokasiIds },
+          });
+        }
+        if (allResourceIds.length > 0) {
+          // Menangkap jurnal yang belum direkonsiliasi berdasarkan petugas
+          jurnalOrConditions.push({
+            id_jadwal: null,
+            id_petugas: { [Op.in]: allResourceIds },
+          });
+        }
 
         let jurnals: any[] = [];
-        if (allResourceIds.length > 0) {
+        if (jurnalOrConditions.length > 0) {
           jurnals = await Model.findAll({
             where: {
-              id_petugas: { [Op.in]: allResourceIds },
               tanggal: {
                 [Op.between]: [startDateStr, endDateStr],
               },
+              [Op.or]: jurnalOrConditions,
             },
             attributes: [
               'id_jurnal',
@@ -573,31 +664,172 @@ export default class Repository {
           });
         }
 
-        const jurnalSlots = new Set<string>();
-        const jurnalDateCount: Record<string, number> = {};
+        const matchedSessionSlots = new Set<string>();
+
+        // Urutkan agar jurnal dengan id_jadwal diproses lebih dulu sebelum fallback unlinked
+        jurnals.sort((a: any, b: any) => {
+          const aHasJadwal = a.id_jadwal ? 0 : 1;
+          const bHasJadwal = b.id_jadwal ? 0 : 1;
+          return aHasJadwal - bHasJadwal;
+        });
 
         for (const jn of jurnals) {
           const r = jn.toJSON ? jn.toJSON() : jn;
-          const pId = resourceToPegawaiMap[r.id_petugas];
-          if (pId && r.tanggal) {
-            const dStr = moment(r.tanggal).format('YYYY-MM-DD');
-            if (r.id_jadwal) {
-              jurnalSlots.add(`${pId}_${dStr}_${r.id_jadwal}`);
-            }
-            if (r.id_jam_pelajaran && r.id_lokasi) {
-              jurnalSlots.add(
-                `${pId}_${dStr}_${r.id_jam_pelajaran}_${r.id_lokasi}`
-              );
-            }
-            const dateKey = `${pId}_${dStr}`;
-            jurnalDateCount[dateKey] = (jurnalDateCount[dateKey] || 0) + 1;
+          if (!r.tanggal) continue;
 
-            if (r.jam_mulai && r.jam_selesai) {
-              const [h1, m1] = String(r.jam_mulai).split(':').map(Number);
-              const [h2, m2] = String(r.jam_selesai).split(':').map(Number);
-              const diff = h2 * 60 + (m2 || 0) - (h1 * 60 + (m1 || 0));
-              if (diff > 0) {
-                teacherMinutes[pId] = (teacherMinutes[pId] || 0) + diff;
+          const dStr = moment(r.tanggal).format('YYYY-MM-DD');
+          const jmSec = parseTimeToSeconds(r.jam_mulai);
+          const jsSec = parseTimeToSeconds(r.jam_selesai);
+          const petugasPegawais =
+            resourceToPegawaiSet.get(r.id_petugas) || new Set<string>();
+
+          let resolvedSlot: ScheduledSlotInfo | null = null;
+
+          // 1. Jika id_jadwal sudah terisi pada jurnal
+          if (r.id_jadwal && jadwalInfoMap.has(r.id_jadwal)) {
+            const candidate = jadwalInfoMap.get(r.id_jadwal)!;
+
+            // Cek apakah jurnal ini sebenarnya milik guru petugas sendiri di kelas & hari yang sama
+            // pada jam mengajarnya sendiri (akibat salah pilih jam pelajaran sebelum rekonsiliasi)
+            let ownBetterMatch: ScheduledSlotInfo | undefined;
+            if (
+              !petugasPegawais.has(candidate.id_pegawai) &&
+              petugasPegawais.size > 0 &&
+              r.id_lokasi &&
+              jmSec !== null
+            ) {
+              const isOutsideCandidateWindow =
+                candidate.mulaiSec !== null &&
+                candidate.selesaiSec !== null &&
+                (jmSec < candidate.mulaiSec - 300 ||
+                  jmSec > candidate.selesaiSec);
+
+              if (isOutsideCandidateWindow) {
+                const classSessions =
+                  classDateSessionsMap.get(`${dStr}_${r.id_lokasi}`) || [];
+                ownBetterMatch = classSessions.find(
+                  (cs) =>
+                    petugasPegawais.has(cs.id_pegawai) &&
+                    cs.mulaiSec !== null &&
+                    cs.selesaiSec !== null &&
+                    jmSec >= cs.mulaiSec - 300 &&
+                    jmSec <= cs.selesaiSec
+                );
+              }
+            }
+
+            const chosen = ownBetterMatch || candidate;
+            if (
+              scheduledSessionSet.has(
+                `${chosen.id_pegawai}_${dStr}_${chosen.id_jadwal}`
+              )
+            ) {
+              resolvedSlot = chosen;
+            }
+          }
+
+          // 2. Fallback untuk jurnal yang belum memiliki id_jadwal valid di kelas terjadwal
+          if (
+            !resolvedSlot &&
+            (!r.id_jadwal ||
+              (!jadwalInfoMap.has(r.id_jadwal) &&
+                r.id_lokasi &&
+                allScheduledLokasiSet.has(r.id_lokasi)))
+          ) {
+            const classSessions = r.id_lokasi
+              ? classDateSessionsMap.get(`${dStr}_${r.id_lokasi}`) || []
+              : [];
+
+            // 2a. Jadwal milik petugas sendiri dengan kelas + jam_pelajaran persis sama
+            if (petugasPegawais.size > 0 && classSessions.length > 0) {
+              resolvedSlot =
+                classSessions.find(
+                  (cs) =>
+                    petugasPegawais.has(cs.id_pegawai) &&
+                    cs.id_jam_pelajaran === r.id_jam_pelajaran
+                ) || null;
+            }
+
+            // 2b. Jadwal milik petugas sendiri di kelas & hari yang sama sesuai jam_mulai (mis. JAM01 vs JAM03FULL)
+            if (
+              !resolvedSlot &&
+              petugasPegawais.size > 0 &&
+              classSessions.length > 0
+            ) {
+              const ownClassSessions = classSessions.filter((cs) =>
+                petugasPegawais.has(cs.id_pegawai)
+              );
+              if (ownClassSessions.length > 0) {
+                resolvedSlot =
+                  ownClassSessions.find(
+                    (cs) =>
+                      !matchedSessionSlots.has(
+                        `${cs.id_pegawai}_${dStr}_${cs.id_jadwal}`
+                      ) &&
+                      jmSec !== null &&
+                      cs.mulaiSec !== null &&
+                      cs.selesaiSec !== null &&
+                      jmSec >= cs.mulaiSec - 900 &&
+                      jmSec <= cs.selesaiSec + 300
+                  ) ||
+                  ownClassSessions.find(
+                    (cs) =>
+                      !matchedSessionSlots.has(
+                        `${cs.id_pegawai}_${dStr}_${cs.id_jadwal}`
+                      )
+                  ) ||
+                  ownClassSessions[0];
+              }
+            }
+
+            // 2c. Guru pengganti: kelas + jam_pelajaran cocok dengan jadwal aktif di kelas tersebut
+            if (!resolvedSlot && classSessions.length > 0) {
+              resolvedSlot =
+                classSessions.find(
+                  (cs) => cs.id_jam_pelajaran === r.id_jam_pelajaran
+                ) ||
+                classSessions.find(
+                  (cs) =>
+                    jmSec !== null &&
+                    cs.mulaiSec !== null &&
+                    cs.selesaiSec !== null &&
+                    jmSec >= cs.mulaiSec - 600 &&
+                    jmSec <= cs.selesaiSec
+                ) ||
+                null;
+            }
+
+            // 2d. Fallback berdasarkan petugas + tanggal + id_jam_pelajaran (jika id_lokasi berisi id ruangan fisik)
+            if (!resolvedSlot && petugasPegawais.size > 0 && r.id_jam_pelajaran) {
+              for (const pId of petugasPegawais) {
+                const tSessions =
+                  teacherDateSessionsMap.get(`${pId}_${dStr}`) || [];
+                const foundByJam = tSessions.find(
+                  (ts) =>
+                    ts.id_jam_pelajaran === r.id_jam_pelajaran &&
+                    !matchedSessionSlots.has(
+                      `${ts.id_pegawai}_${dStr}_${ts.id_jadwal}`
+                    )
+                );
+                if (foundByJam) {
+                  resolvedSlot = foundByJam;
+                  break;
+                }
+              }
+            }
+          }
+
+          if (resolvedSlot) {
+            const ownerPegawaiId = resolvedSlot.id_pegawai;
+            matchedSessionSlots.add(
+              `${ownerPegawaiId}_${dStr}_${resolvedSlot.id_jadwal}`
+            );
+
+            if (jmSec !== null && jsSec !== null) {
+              const diffSec = jsSec - jmSec;
+              if (diffSec > 0) {
+                teacherSeconds[ownerPegawaiId] =
+                  (teacherSeconds[ownerPegawaiId] || 0) + diffSec;
               }
             }
           }
@@ -734,26 +966,13 @@ export default class Repository {
 
         for (const pId of teacherIds) {
           const sessions = teacherScheduledSessions[pId] || [];
-          const availableJurnalCount = { ...jurnalDateCount };
 
           for (const ses of sessions) {
             const dStr = ses.date;
-            const slotKey1 = `${pId}_${dStr}_${ses.id_jadwal}`;
-            const slotKey2 = `${pId}_${dStr}_${ses.id_jam_pelajaran}_${ses.id_lokasi}`;
-            const dateKey = `${pId}_${dStr}`;
+            const slotKey = `${pId}_${dStr}_${ses.id_jadwal}`;
 
-            const hasSlotJurnal =
-              jurnalSlots.has(slotKey1) ||
-              (ses.id_jam_pelajaran &&
-                ses.id_lokasi &&
-                jurnalSlots.has(slotKey2));
-            const hasGeneralJurnal = (availableJurnalCount[dateKey] || 0) > 0;
-
-            if (hasSlotJurnal || hasGeneralJurnal) {
+            if (matchedSessionSlots.has(slotKey)) {
               teacherMap[pId].hadir += 1;
-              if (!hasSlotJurnal && availableJurnalCount[dateKey] > 0) {
-                availableJurnalCount[dateKey] -= 1;
-              }
             } else if (sickDatesPerPegawai[pId]?.has(dStr)) {
               teacherMap[pId].sakit += 1;
             } else if (izinDatesPerPegawai[pId]?.has(dStr)) {
@@ -784,7 +1003,8 @@ export default class Repository {
         kehadiranPersen = 100;
       }
 
-      const totalMin = teacherMinutes[g.id_pegawai] || 0;
+      const totalSec = teacherSeconds[g.id_pegawai] || 0;
+      const totalMin = Math.floor(totalSec / 60);
       const totalJamHours = Math.floor(totalMin / 60);
       const totalJamMins = totalMin % 60;
       const totalJamDecimal = Math.round((totalMin / 60) * 10) / 10;

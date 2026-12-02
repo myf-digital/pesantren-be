@@ -684,8 +684,21 @@ export default class LaporanPresensiRepository {
           LEFT JOIN cabang c ON jik.id_cabang = c.id_cabang
           
           LEFT JOIN kebersihan_inspeksi ki 
-            ON jik.id_jadwal = ki.id_jadwal 
-            AND ki.tanggal = :tanggal
+            ON ki.tanggal = :tanggal
+            AND ki.id_petugas = jik.id_petugas
+            AND (
+              ki.id_jadwal = jik.id_jadwal
+              OR ki.kode_slot::text = jik.kode_slot::text
+              OR (
+                msw.jam_mulai IS NOT NULL
+                AND msw.jam_selesai IS NOT NULL
+                AND ki.waktu IS NOT NULL
+                AND (
+                  (msw.jam_mulai <= msw.jam_selesai AND ki.waktu BETWEEN msw.jam_mulai AND msw.jam_selesai)
+                  OR (msw.jam_mulai > msw.jam_selesai AND (ki.waktu >= msw.jam_mulai OR ki.waktu <= msw.jam_selesai))
+                )
+              )
+            )
 
         LEFT JOIN perizinan_santri ps
             ON peg.id_pegawai = ps.id_pegawai
