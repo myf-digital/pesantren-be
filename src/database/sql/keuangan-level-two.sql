@@ -11,10 +11,22 @@ akun AS (
    WHERE COALESCE(a.is_active, TRUE) = TRUE
      AND COALESCE(kk.is_active, TRUE) = TRUE
 ),
+-- Tanggal dashboard: parameter :tanggal (YYYY-MM-DD), default tanggal rekap valid
+-- terakhir (akun aktif dan scope tahun ajaran sesuai). Periode tetap MTD.
 tanggal_acuan AS (
-   SELECT MAX(r.tanggal)::date AS tanggal_dashboard
-   FROM public.keu_rekap_harian r
-   WHERE COALESCE(r.is_current, TRUE) = TRUE
+   SELECT COALESCE(
+       CAST(:tanggal AS date),
+       (
+           SELECT MAX(r.tanggal)::date
+           FROM public.keu_rekap_harian r
+           INNER JOIN akun a ON a.id_akun = r.id_akun
+           WHERE COALESCE(r.is_current, TRUE) = TRUE
+             AND (
+                   (a.is_periodik_tahun_ajaran IS TRUE AND r.id_tahunajaran IS NOT NULL)
+                OR (a.is_periodik_tahun_ajaran IS FALSE AND r.id_tahunajaran IS NULL)
+             )
+       )
+   ) AS tanggal_dashboard
 ),
 periode AS (
    SELECT
@@ -90,6 +102,8 @@ kartu_mutasi AS (
 -- Komponen 2: aktual akun bertarget / target penuh dan target prorata.
 -- Akun periodik dicocokkan dengan id_tahunajaran; nonperiodik berdasarkan akun.
 -- Aktual hanya dihitung satu kali per baris rekap meskipun target bertumpang tindih.
+-- Hanya target yang masih berjalan pada bulan dashboard (periode_selesai >= awal bulan)
+-- agar target lama yang masih is_current tidak memperlebar periode laporan.
 target_aktif AS (
    SELECT
        t.id_target, t.nama_target, t.id_akun,
@@ -110,6 +124,7 @@ target_aktif AS (
    WHERE COALESCE(t.is_current, TRUE) = TRUE
      AND t.jenis_target = 'Penerimaan'
      AND t.periode_mulai <= p.tanggal_dashboard
+     AND t.periode_selesai >= p.awal_bulan
      AND t.periode_selesai >= t.periode_mulai
      AND (
            a.is_periodik_tahun_ajaran IS FALSE
@@ -248,14 +263,19 @@ cakupan_target AS (
    FROM akun a
 ),
 -- --------------------------------------------------------------------------
--- C. TOTAL SALDO REKAP: SNAPSHOT TERAKHIR PER AKUN + TAHUN AJARAN
+-- C. TOTAL SALDO REKAP: SNAPSHOT TERAKHIR PER AKUN
+-- Akun periodik hanya memakai tahun ajaran terbaru (rekap dengan tanggal terakhir;
+-- jika bertepatan, tahun ajaran dengan nomor_urut terbesar), karena saldo TA lama
+-- dibawa menjadi saldo_awal TA baru. Akun nonperiodik tidak berubah.
 saldo_snapshot AS (
-   SELECT DISTINCT ON (r.id_akun, r.id_tahunajaran)
+   SELECT DISTINCT ON (r.id_akun)
        r.id_akun, r.id_tahunajaran, r.tanggal,
        r.saldo_awal, r.saldo_akhir, r.id_rekap
    FROM rekap r
-   ORDER BY r.id_akun, r.id_tahunajaran,
-            r.tanggal DESC, r.updated_at DESC NULLS LAST,
+   LEFT JOIN public.tahun_ajaran ta ON ta.id_tahunajaran = r.id_tahunajaran
+   ORDER BY r.id_akun,
+            r.tanggal DESC, ta.nomor_urut DESC NULLS LAST,
+            r.updated_at DESC NULLS LAST,
             r.created_at DESC NULLS LAST, r.id_rekap DESC
 ),
 saldo_total AS (
@@ -536,6 +556,23 @@ tahun_ajaran_aktif AS (
    LIMIT 1
 ),
 -- --------------------------------------------------------------------------
+-- BANTUAN (BEASISWA/KERINGANAN) TA AKTIF, CURRENT, STATUS DINORMALISASI
+-- status_final adalah teks bebas hasil import; dinormalisasi (trim + kapital awal)
+-- agar 'disetujui' / ' Disetujui ' tetap terhitung. Nilai ditetapkan dan penerima
+-- hanya dihitung untuk status Disetujui, Direalisasi, dan Selesai.
+bantuan_ta_aktif AS (
+   SELECT
+       b.id_rekap_beasiswa, b.id_tahunajaran, b.id_santri, b.id_jenis_beasiswa,
+       b.id_batch, b.jenis_bantuan, b.nama_program,
+       INITCAP(BTRIM(b.status_final)) AS status_final,
+       b.tanggal_data, b.nilai_diajukan, b.nilai_ditetapkan, b.nilai_realisasi,
+       b.is_current, b.keterangan, b.cakupan_data, b.created_at, b.updated_at,
+       (INITCAP(BTRIM(b.status_final)) IN ('Disetujui', 'Direalisasi', 'Selesai')) AS is_status_ditetapkan
+   FROM public.keu_beasiswa b
+   INNER JOIN tahun_ajaran_aktif ta ON ta.id_tahunajaran = b.id_tahunajaran
+   WHERE b.is_current IS TRUE
+),
+-- --------------------------------------------------------------------------
 -- SESSION 4. ANGGARAN: 6 SUB-SESSION JUMLAH + NILAI
 -- Menggunakan seluruh versi current; tanggal update terakhir ditampilkan terpisah.
 -- Sisa per pengajuan = nilai_disetujui - nilai_realisasi.
@@ -550,7 +587,7 @@ anggaran_aktif AS (
 ),
 anggaran_metadata AS (
    SELECT
-       MAX(COALESCE(a.updated_at, a.created_at)) AS waktu_update_terakhir,
+       MAX(COALESCE(a.updated_at, a.created_at)) FILTER (WHERE a.is_current IS TRUE) AS waktu_update_terakhir,
        COUNT(*) FILTER (WHERE a.is_current IS TRUE)::bigint AS jumlah_record_current
    FROM public.keu_anggaran a
 ),
@@ -611,16 +648,14 @@ anggaran_detail_json AS (
 -- Baris Agregat tidak dihitung sebagai jumlah penerima santri.
 beasiswa_aktif AS (
    SELECT b.*
-   FROM public.keu_beasiswa b
-   INNER JOIN tahun_ajaran_aktif ta ON ta.id_tahunajaran = b.id_tahunajaran
-   WHERE b.is_current IS TRUE
-     AND b.jenis_bantuan = 'Beasiswa'
+   FROM bantuan_ta_aktif b
+   WHERE b.jenis_bantuan = 'Beasiswa'
 ),
 beasiswa_kpi AS (
    SELECT
        COUNT(*)::bigint AS jumlah_record,
        COUNT(*) FILTER (WHERE cakupan_data = 'PerPenerima')::bigint AS jumlah_record_per_penerima,
-       COUNT(DISTINCT id_santri) FILTER (WHERE cakupan_data = 'PerPenerima' AND id_santri IS NOT NULL)::bigint AS jumlah_penerima_santri,
+       COUNT(DISTINCT id_santri) FILTER (WHERE cakupan_data = 'PerPenerima' AND id_santri IS NOT NULL AND is_status_ditetapkan)::bigint AS jumlah_penerima_santri,
        COUNT(*) FILTER (WHERE cakupan_data = 'Agregat')::bigint AS jumlah_record_agregat,
        COUNT(*) FILTER (WHERE status_final = 'Diajukan')::bigint AS jumlah_diajukan,
        COUNT(*) FILTER (WHERE status_final = 'Disetujui')::bigint AS jumlah_disetujui,
@@ -628,8 +663,10 @@ beasiswa_kpi AS (
        COUNT(*) FILTER (WHERE status_final = 'Ditolak')::bigint AS jumlah_ditolak,
        COUNT(*) FILTER (WHERE status_final = 'Dicabut')::bigint AS jumlah_dicabut,
        COUNT(*) FILTER (WHERE status_final = 'Selesai')::bigint AS jumlah_selesai,
+       -- Status di luar daftar baku (status_final teks bebas) agar total = jumlah rincian
+       COUNT(*) FILTER (WHERE status_final IS NULL OR status_final NOT IN ('Diajukan','Disetujui','Direalisasi','Ditolak','Dicabut','Selesai'))::bigint AS jumlah_status_lainnya,
        COALESCE(SUM(nilai_diajukan),0)::numeric(18,2) AS total_nilai_diajukan,
-       COALESCE(SUM(nilai_ditetapkan),0)::numeric(18,2) AS total_nilai_ditetapkan,
+       COALESCE(SUM(nilai_ditetapkan) FILTER (WHERE is_status_ditetapkan),0)::numeric(18,2) AS total_nilai_ditetapkan,
        COALESCE(SUM(nilai_realisasi),0)::numeric(18,2) AS total_nilai_realisasi
    FROM beasiswa_aktif
 ),
@@ -640,18 +677,18 @@ beasiswa_tampilan_kpi AS (
        COALESCE((
            SELECT SUM(b.nilai_ditetapkan)
            FROM beasiswa_aktif b
-           WHERE b.cakupan_data = 'PerPenerima'
+           WHERE b.cakupan_data = 'PerPenerima' AND b.is_status_ditetapkan
        ), 0)::numeric(18,2) AS total_nilai_ditetapkan_per_penerima,
        COALESCE((
            SELECT SUM(b.nilai_ditetapkan)
            FROM beasiswa_aktif b
-           WHERE b.cakupan_data = 'Agregat'
+           WHERE b.cakupan_data = 'Agregat' AND b.is_status_ditetapkan
        ), 0)::numeric(18,2) AS total_nilai_ditetapkan_agregat,
        CASE WHEN bk.jumlah_penerima_santri = 0 THEN 0::numeric(18,2)
             ELSE ROUND(COALESCE((
                 SELECT SUM(b.nilai_ditetapkan)
                 FROM beasiswa_aktif b
-                WHERE b.cakupan_data = 'PerPenerima'
+                WHERE b.cakupan_data = 'PerPenerima' AND b.is_status_ditetapkan
             ), 0) / bk.jumlah_penerima_santri, 2)
        END AS rata_rata_nilai_per_santri,
        (SELECT MAX(COALESCE(b.updated_at, b.created_at)) FROM beasiswa_aktif b)
@@ -683,27 +720,8 @@ beasiswa_detail_json AS (
 -- SESSION 6. KERINGANAN (TA AKTIF, CURRENT)
 keringanan_aktif AS (
    SELECT b.*
-   FROM public.keu_beasiswa b
-   INNER JOIN tahun_ajaran_aktif ta ON ta.id_tahunajaran = b.id_tahunajaran
-   WHERE b.is_current IS TRUE
-     AND b.jenis_bantuan = 'Keringanan'
-),
-keringanan_kpi AS (
-   SELECT
-       COUNT(*)::bigint AS jumlah_record,
-       COUNT(*) FILTER (WHERE cakupan_data = 'PerPenerima')::bigint AS jumlah_record_per_penerima,
-       COUNT(DISTINCT id_santri) FILTER (WHERE cakupan_data = 'PerPenerima' AND id_santri IS NOT NULL)::bigint AS jumlah_penerima_santri,
-       COUNT(*) FILTER (WHERE cakupan_data = 'Agregat')::bigint AS jumlah_record_agregat,
-       COUNT(*) FILTER (WHERE status_final = 'Diajukan')::bigint AS jumlah_diajukan,
-       COUNT(*) FILTER (WHERE status_final = 'Disetujui')::bigint AS jumlah_disetujui,
-       COUNT(*) FILTER (WHERE status_final = 'Direalisasi')::bigint AS jumlah_direalisasi,
-       COUNT(*) FILTER (WHERE status_final = 'Ditolak')::bigint AS jumlah_ditolak,
-       COUNT(*) FILTER (WHERE status_final = 'Dicabut')::bigint AS jumlah_dicabut,
-       COUNT(*) FILTER (WHERE status_final = 'Selesai')::bigint AS jumlah_selesai,
-       COALESCE(SUM(nilai_diajukan),0)::numeric(18,2) AS total_nilai_diajukan,
-       COALESCE(SUM(nilai_ditetapkan),0)::numeric(18,2) AS total_nilai_ditetapkan,
-       COALESCE(SUM(nilai_realisasi),0)::numeric(18,2) AS total_nilai_realisasi
-   FROM keringanan_aktif
+   FROM bantuan_ta_aktif b
+   WHERE b.jenis_bantuan = 'Keringanan'
 ),
 keringanan_detail_json AS (
    SELECT COALESCE(json_agg(json_build_object(
@@ -729,10 +747,8 @@ keringanan_detail_json AS (
 -- SESSION 6 : STATUS BEASISWA + KERINGANAN TAHUN AJARAN AKTIF
 bantuan_gabungan_aktif AS (
    SELECT b.*
-   FROM public.keu_beasiswa b
-   INNER JOIN tahun_ajaran_aktif ta ON ta.id_tahunajaran = b.id_tahunajaran
-   WHERE b.is_current IS TRUE
-     AND b.jenis_bantuan IN ('Beasiswa', 'Keringanan')
+   FROM bantuan_ta_aktif b
+   WHERE b.jenis_bantuan IN ('Beasiswa', 'Keringanan')
 ),
 bantuan_gabungan_kpi AS (
    SELECT
@@ -743,12 +759,14 @@ bantuan_gabungan_kpi AS (
        COUNT(*) FILTER (WHERE status_final = 'Ditolak')::bigint AS jumlah_ditolak,
        COUNT(*) FILTER (WHERE status_final = 'Dicabut')::bigint AS jumlah_dicabut,
        COUNT(*) FILTER (WHERE status_final = 'Selesai')::bigint AS jumlah_selesai,
+       -- Status di luar daftar baku (status_final teks bebas) agar total = jumlah rincian
+       COUNT(*) FILTER (WHERE status_final IS NULL OR status_final NOT IN ('Diajukan','Disetujui','Direalisasi','Ditolak','Dicabut','Selesai'))::bigint AS jumlah_status_lainnya,
        COUNT(DISTINCT id_santri) FILTER (
-           WHERE cakupan_data = 'PerPenerima' AND id_santri IS NOT NULL
+           WHERE cakupan_data = 'PerPenerima' AND id_santri IS NOT NULL AND is_status_ditetapkan
        )::bigint AS jumlah_penerima_santri,
        COUNT(*) FILTER (WHERE cakupan_data = 'Agregat')::bigint AS jumlah_record_agregat,
        COALESCE(SUM(nilai_diajukan),0)::numeric(18,2) AS total_nilai_diajukan,
-       COALESCE(SUM(nilai_ditetapkan),0)::numeric(18,2) AS total_nilai_ditetapkan,
+       COALESCE(SUM(nilai_ditetapkan) FILTER (WHERE is_status_ditetapkan),0)::numeric(18,2) AS total_nilai_ditetapkan,
        COALESCE(SUM(nilai_realisasi),0)::numeric(18,2) AS total_nilai_realisasi,
        COUNT(*) FILTER (WHERE jenis_bantuan = 'Beasiswa')::bigint AS jumlah_record_beasiswa,
        COUNT(*) FILTER (WHERE jenis_bantuan = 'Keringanan')::bigint AS jumlah_record_keringanan,
@@ -765,11 +783,13 @@ bantuan_gabungan_per_jenis AS (
        COUNT(*) FILTER (WHERE status_final = 'Ditolak')::bigint AS jumlah_ditolak,
        COUNT(*) FILTER (WHERE status_final = 'Dicabut')::bigint AS jumlah_dicabut,
        COUNT(*) FILTER (WHERE status_final = 'Selesai')::bigint AS jumlah_selesai,
+       -- Status di luar daftar baku (status_final teks bebas) agar total = jumlah rincian
+       COUNT(*) FILTER (WHERE status_final IS NULL OR status_final NOT IN ('Diajukan','Disetujui','Direalisasi','Ditolak','Dicabut','Selesai'))::bigint AS jumlah_status_lainnya,
        COUNT(DISTINCT id_santri) FILTER (
-           WHERE cakupan_data = 'PerPenerima' AND id_santri IS NOT NULL
+           WHERE cakupan_data = 'PerPenerima' AND id_santri IS NOT NULL AND is_status_ditetapkan
        )::bigint AS jumlah_penerima_santri,
        COALESCE(SUM(nilai_diajukan),0)::numeric(18,2) AS total_nilai_diajukan,
-       COALESCE(SUM(nilai_ditetapkan),0)::numeric(18,2) AS total_nilai_ditetapkan,
+       COALESCE(SUM(nilai_ditetapkan) FILTER (WHERE is_status_ditetapkan),0)::numeric(18,2) AS total_nilai_ditetapkan,
        COALESCE(SUM(nilai_realisasi),0)::numeric(18,2) AS total_nilai_realisasi
    FROM bantuan_gabungan_aktif
    GROUP BY jenis_bantuan
@@ -784,6 +804,7 @@ bantuan_gabungan_jenis_json AS (
        'jumlah_ditolak', j.jumlah_ditolak,
        'jumlah_dicabut', j.jumlah_dicabut,
        'jumlah_selesai', j.jumlah_selesai,
+       'jumlah_status_lainnya', j.jumlah_status_lainnya,
        'jumlah_penerima_santri', j.jumlah_penerima_santri,
        'total_nilai_diajukan', j.total_nilai_diajukan,
        'total_nilai_ditetapkan', j.total_nilai_ditetapkan,
@@ -866,7 +887,7 @@ SELECT
        'akhir_pembanding', p.akhir_bulan_lalu,
        'awal_tahun', p.awal_tahun,
        'awal_grafik', p.awal_grafik,
-       'dasar_tanggal_dashboard', 'MAX(keu_rekap_harian.tanggal) WHERE is_current = TRUE',
+       'dasar_tanggal_dashboard', 'Parameter tanggal, atau MAX(keu_rekap_harian.tanggal) current pada akun aktif dengan scope tahun ajaran valid',
        'tanggal_snapshot_keuangan', p.tanggal_dashboard
    ) AS parameter_dashboard,
    json_build_object(
@@ -917,6 +938,7 @@ SELECT
        'rumus_sisa_saldo', 'total_pemasukan_mtd - total_pengeluaran_mtd',
        'keterangan_sisa_saldo', 'Sisa saldo adalah selisih pemasukan dan pengeluaran selama periode bulan berjalan; bukan posisi saldo kas.',
        'total_saldo_rekap', st.total_saldo_rekap,
+       'metode_saldo', 'Saldo akhir terakhir per akun; akun periodik hanya tahun ajaran terbaru.',
        'jumlah_pos_saldo', st.jumlah_pos_saldo,
        'jumlah_akun_memiliki_saldo', st.jumlah_akun_memiliki_saldo,
        'tanggal_saldo_terakhir', st.tanggal_saldo_terakhir,
@@ -994,6 +1016,7 @@ SELECT
        'jumlah_ditolak', bk.jumlah_ditolak,
        'jumlah_dicabut', bk.jumlah_dicabut,
        'jumlah_selesai', bk.jumlah_selesai,
+       'jumlah_status_lainnya', bk.jumlah_status_lainnya,
        'total_nilai_diajukan', bk.total_nilai_diajukan,
        'total_nilai_ditetapkan', bk.total_nilai_ditetapkan,
        'total_nilai_realisasi', bk.total_nilai_realisasi,
@@ -1011,6 +1034,7 @@ SELECT
        'jumlah_ditolak', bgk.jumlah_ditolak,
        'jumlah_dicabut', bgk.jumlah_dicabut,
        'jumlah_selesai', bgk.jumlah_selesai,
+       'jumlah_status_lainnya', bgk.jumlah_status_lainnya,
        'jumlah_penerima_santri', bgk.jumlah_penerima_santri,
        'jumlah_record_agregat', bgk.jumlah_record_agregat,
        'total_nilai_diajukan', bgk.total_nilai_diajukan,
@@ -1084,7 +1108,6 @@ CROSS JOIN anggaran_metadata am
 CROSS JOIN beasiswa_kpi bk
 CROSS JOIN beasiswa_tampilan_kpi btk
 CROSS JOIN beasiswa_detail_json bd
-CROSS JOIN keringanan_kpi kk
 CROSS JOIN keringanan_detail_json kd
 CROSS JOIN bantuan_gabungan_kpi bgk
 CROSS JOIN bantuan_gabungan_jenis_json bgj

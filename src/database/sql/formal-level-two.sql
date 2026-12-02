@@ -1,11 +1,24 @@
 WITH
+-- 00. TANGGAL DASHBOARD: parameter :tanggal (YYYY-MM-DD), default D-1.
+--     Jika D-1 jatuh pada Ahad (libur sekolah), default mundur ke Sabtu.
+--     Tanggal yang dikirim lewat parameter tetap dipakai apa adanya.
+param_tanggal AS (
+   SELECT COALESCE(
+       CAST(:tanggal AS date),
+       CASE
+           WHEN EXTRACT(ISODOW FROM CURRENT_DATE - 1) = 7
+           THEN (CURRENT_DATE - 2)::date
+           ELSE (CURRENT_DATE - 1)::date
+       END
+   ) AS tanggal_dashboard
+),
 -- 01. PARAMETER DASHBOARD
 param AS (
    SELECT
-       (CURRENT_DATE - 1)::date AS tanggal_dashboard,
-       (CURRENT_DATE - 30)::date AS tanggal_mulai_trend,
-       (CURRENT_DATE - 1)::date AS tanggal_akhir_trend,
-       CASE EXTRACT(ISODOW FROM CURRENT_DATE - 1)
+       pt.tanggal_dashboard,
+       (pt.tanggal_dashboard - 29)::date AS tanggal_mulai_trend,
+       pt.tanggal_dashboard AS tanggal_akhir_trend,
+       CASE EXTRACT(ISODOW FROM pt.tanggal_dashboard)
            WHEN 1 THEN 'Senin'
            WHEN 2 THEN 'Selasa'
            WHEN 3 THEN 'Rabu'
@@ -30,6 +43,7 @@ param AS (
        '#84CC16'::text AS warna_baik,
        '#EAB308'::text AS warna_cukup,
        '#DC2626'::text AS warna_kurang
+   FROM param_tanggal pt
 ),
 -- 02. SANTRI FORMAL AKTIF
 santri_formal AS (
@@ -69,6 +83,8 @@ santri_formal AS (
        pks.created_at DESC NULLS LAST
 ),
 -- 03. ABSENSI SANTRI D-1
+-- Satu status per santri per hari: Hadir jika hadir di minimal satu sesi,
+-- jika tidak, prioritas Sakit > Izin > Alfa.
 absensi_santri AS (
    SELECT DISTINCT ON (a.id_santri, a.tanggal)
        a.id_absen,
@@ -102,6 +118,13 @@ absensi_santri AS (
    ORDER BY
        a.id_santri,
        a.tanggal,
+       CASE a.status_kehadiran::text
+           WHEN 'Hadir' THEN 1
+           WHEN 'Sakit' THEN 2
+           WHEN 'Izin' THEN 3
+           WHEN 'Alfa' THEN 4
+           ELSE 5
+       END,
        a.created_at DESC NULLS LAST,
        a.id_absen DESC
 ),
@@ -473,31 +496,37 @@ izin_guru AS (
        pi.created_at DESC NULLS LAST
 ),
 -- 12. AGREGASI JURNAL PER GROUP
+-- Jurnal yang belum ditutup (jam_selesai NULL) dianggap berjalan sampai
+-- jam selesai jadwal, sehingga jurnal yang dibuka tepat di jam mulai jadwal
+-- tetap terhitung "dalam jadwal".
 group_jurnal AS (
    SELECT
        gj.id_jadwal,
        COUNT(jr.id_jurnal) AS jumlah_jurnal,
        COUNT(jr.id_jurnal) FILTER (
            WHERE jr.jam_mulai IS NOT NULL
-             AND COALESCE(jr.jam_selesai, jr.jam_mulai) IS NOT NULL
              AND jr.jam_mulai < gj.jam_selesai_jadwal
-             AND COALESCE(jr.jam_selesai, jr.jam_mulai) > gj.jam_mulai_jadwal
+             AND COALESCE(jr.jam_selesai, gj.jam_selesai_jadwal) > gj.jam_mulai_jadwal
        ) AS jumlah_jurnal_dalam_jadwal,
        COUNT(jr.id_jurnal) FILTER (
            WHERE jr.jam_mulai IS NOT NULL
-             AND COALESCE(jr.jam_selesai, jr.jam_mulai) IS NOT NULL
              AND NOT (
                    jr.jam_mulai < gj.jam_selesai_jadwal
-               AND COALESCE(jr.jam_selesai, jr.jam_mulai) > gj.jam_mulai_jadwal
+               AND COALESCE(jr.jam_selesai, gj.jam_selesai_jadwal) > gj.jam_mulai_jadwal
              )
        ) AS jumlah_jurnal_di_luar_jadwal,
        COUNT(jr.id_jurnal) FILTER (
            WHERE jr.jam_mulai IS NOT NULL
-             AND COALESCE(jr.jam_selesai, jr.jam_mulai) IS NOT NULL
              AND jr.jam_mulai < gj.jam_selesai_jadwal
-             AND COALESCE(jr.jam_selesai, jr.jam_mulai) > gj.jam_mulai_jadwal
+             AND COALESCE(jr.jam_selesai, gj.jam_selesai_jadwal) > gj.jam_mulai_jadwal
              AND jr.id_guru_jurnal = ANY(gj.id_guru_efektif_array)
        ) AS jumlah_jurnal_valid,
+       COALESCE(SUM(jr.durasi_menit_aktual) FILTER (
+           WHERE jr.jam_mulai IS NOT NULL
+             AND jr.jam_mulai < gj.jam_selesai_jadwal
+             AND COALESCE(jr.jam_selesai, gj.jam_selesai_jadwal) > gj.jam_mulai_jadwal
+             AND jr.id_guru_jurnal = ANY(gj.id_guru_efektif_array)
+       ), 0) AS durasi_menit_terlaksana,
        COUNT(DISTINCT jr.id_guru_jurnal) FILTER (
            WHERE jr.id_guru_jurnal IS NOT NULL
        ) AS jumlah_guru_jurnal,
@@ -564,6 +593,7 @@ detail_sesi AS (
        gjr.jumlah_jurnal_valid,
        gjr.jumlah_guru_jurnal,
        gjr.id_guru_jurnal_array,
+       gjr.durasi_menit_terlaksana,
        rj.id_jurnal,
        rj.id_guru_jurnal,
        rj.nama_guru_jurnal,
@@ -700,7 +730,7 @@ rekap_sesi AS (
        COALESCE(SUM(jumlah_slot_jadwal), 0) AS jp_terjadwal,
        COALESCE(SUM(CASE WHEN is_sesi_terlaksana = 1 THEN jumlah_slot_jadwal ELSE 0 END), 0) AS jp_terlaksana,
        COALESCE(SUM(durasi_menit_jadwal), 0) AS total_menit_terjadwal,
-       COALESCE(SUM(CASE WHEN is_sesi_terlaksana = 1 THEN durasi_menit_aktual ELSE 0 END), 0) AS total_menit_terlaksana
+       COALESCE(SUM(durasi_menit_terlaksana), 0) AS total_menit_terlaksana
    FROM detail_sesi
 ),
 -- 14. GURU UNIK - STATUS HARIAN
@@ -803,7 +833,14 @@ rekap_kelas AS (
        COUNT(*) FILTER (WHERE UPPER(TRIM(jenis_lembaga)) = 'MTS') AS kelas_mts,
        COUNT(*) FILTER (WHERE UPPER(TRIM(jenis_lembaga)) = 'MA') AS kelas_ma,
        COUNT(*) FILTER (WHERE UPPER(TRIM(jenis_lembaga)) = 'SMP') AS kelas_smp,
-       COUNT(*) FILTER (WHERE UPPER(TRIM(jenis_lembaga)) = 'SMK') AS kelas_smk
+       COUNT(*) FILTER (WHERE UPPER(TRIM(jenis_lembaga)) = 'SMK') AS kelas_smk,
+       COUNT(*) FILTER (WHERE UPPER(TRIM(jenis_lembaga)) = 'SD') AS kelas_sd,
+       COUNT(*) FILTER (WHERE UPPER(TRIM(jenis_lembaga)) = 'MI') AS kelas_mi,
+       COUNT(*) FILTER (WHERE UPPER(TRIM(jenis_lembaga)) = 'SMA') AS kelas_sma,
+       -- Jenjang lain (Diniyah, Perguruan Tinggi, dst.) agar total = jumlah rincian
+       COUNT(*) FILTER (
+           WHERE UPPER(TRIM(jenis_lembaga)) NOT IN ('MTS', 'MA', 'SMP', 'SMK', 'SD', 'MI', 'SMA')
+       ) AS kelas_lainnya
    FROM kelas_formal_aktif
 ),
 -- 16. KPI UTAMA
@@ -842,6 +879,10 @@ kpi AS (
        rkls.kelas_ma,
        rkls.kelas_smp,
        rkls.kelas_smk,
+       rkls.kelas_sd,
+       rkls.kelas_mi,
+       rkls.kelas_sma,
+       rkls.kelas_lainnya,
        rse.sesi_terjadwal,
        rse.sesi_terlaksana,
        rse.sesi_tidak_terlaksana,
@@ -979,7 +1020,7 @@ unit_sesi AS (
        COALESCE(SUM(ds.jumlah_slot_jadwal), 0) AS jp_terjadwal,
        COALESCE(SUM(CASE WHEN ds.is_sesi_terlaksana = 1 THEN ds.jumlah_slot_jadwal ELSE 0 END), 0) AS jp_terlaksana,
        COALESCE(SUM(ds.durasi_menit_jadwal), 0) AS total_menit_terjadwal,
-       COALESCE(SUM(CASE WHEN ds.is_sesi_terlaksana = 1 THEN ds.durasi_menit_aktual ELSE 0 END), 0) AS total_menit_terlaksana
+       COALESCE(SUM(ds.durasi_menit_terlaksana), 0) AS total_menit_terlaksana
    FROM detail_sesi ds
    INNER JOIN public.lembaga_pendidikan_formal lpf
        ON lpf.id_lembaga = ds.id_lembaga
@@ -1174,6 +1215,13 @@ absensi_trend AS (
    ORDER BY
        a.id_santri,
        a.tanggal,
+       CASE a.status_kehadiran::text
+           WHEN 'Hadir' THEN 1
+           WHEN 'Sakit' THEN 2
+           WHEN 'Izin' THEN 3
+           WHEN 'Alfa' THEN 4
+           ELSE 5
+       END,
        a.created_at DESC NULLS LAST,
        a.id_absen DESC
 ),
@@ -1331,6 +1379,7 @@ detail_sesi_json AS (
                    'jam_mulai_aktual', d.jam_mulai_aktual,
                    'jam_selesai_aktual', d.jam_selesai_aktual,
                    'durasi_menit_aktual', d.durasi_menit_aktual,
+                   'durasi_menit_terlaksana', d.durasi_menit_terlaksana,
                    'is_sesi_terlaksana', d.is_sesi_terlaksana,
                    'is_sesi_tidak_terlaksana', d.is_sesi_tidak_terlaksana,
                    'is_sesi_anomali', d.is_sesi_anomali,
@@ -1654,6 +1703,10 @@ SELECT
        'kelas_ma', ps.kelas_ma,
        'kelas_smp', ps.kelas_smp,
        'kelas_smk', ps.kelas_smk,
+       'kelas_sd', ps.kelas_sd,
+       'kelas_mi', ps.kelas_mi,
+       'kelas_sma', ps.kelas_sma,
+       'kelas_lainnya', ps.kelas_lainnya,
        'total_guru', ps.total_guru,
        'guru_l', ps.guru_l,
        'guru_p', ps.guru_p,

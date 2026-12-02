@@ -650,15 +650,12 @@ export default class Controller {
   public async summaryExecutive(req: Request, res: Response) {
     try {
       const tanggal: any = req?.query?.tanggal || '';
-      const tanggal_mulai: any = req?.query?.tanggal_mulai || '';
-      const tanggal_selesai: any = req?.query?.tanggal_selesai || '';
-      const data = await service.getSummaryExecutive(
-        tanggal,
-        tanggal_mulai,
-        tanggal_selesai,
-      );
+      const data = await service.getSummaryExecutive(tanggal);
       return response.success(SUCCESS_RETRIEVED, data, res);
     } catch (err: any) {
+      if (err?.statusCode === 400) {
+        return response.failed(err.message, 400, res);
+      }
       return helper.catchError(`executive: ${err?.message}`, 500, res);
     }
   }
@@ -666,15 +663,12 @@ export default class Controller {
   public async kepesantrenanLevelTwo(req: Request, res: Response) {
     try {
       const tanggal: any = req?.query?.tanggal || '';
-      const tanggal_mulai: any = req?.query?.tanggal_mulai || '';
-      const tanggal_selesai: any = req?.query?.tanggal_selesai || '';
-      const data = await service.getKepesantrenanLevelTwo(
-        tanggal,
-        tanggal_mulai,
-        tanggal_selesai,
-      );
+      const data = await service.getKepesantrenanLevelTwo(tanggal);
       return response.success(SUCCESS_RETRIEVED, data, res);
     } catch (err: any) {
+      if (err?.statusCode === 400) {
+        return response.failed(err.message, 400, res);
+      }
       return helper.catchError(`kepesantrenan level two: ${err?.message}`, 500, res);
     }
   }
@@ -682,15 +676,12 @@ export default class Controller {
   public async formalLevelTwo(req: Request, res: Response) {
     try {
       const tanggal: any = req?.query?.tanggal || '';
-      const tanggal_mulai: any = req?.query?.tanggal_mulai || '';
-      const tanggal_selesai: any = req?.query?.tanggal_selesai || '';
-      const data = await service.getFormalLevelTwo(
-        tanggal,
-        tanggal_mulai,
-        tanggal_selesai,
-      );
+      const data = await service.getFormalLevelTwo(tanggal);
       return response.success(SUCCESS_RETRIEVED, data, res);
     } catch (err: any) {
+      if (err?.statusCode === 400) {
+        return response.failed(err.message, 400, res);
+      }
       return helper.catchError(`formal level two: ${err?.message}`, 500, res);
     }
   }
@@ -698,15 +689,12 @@ export default class Controller {
   public async nonFormalLevelTwo(req: Request, res: Response) {
     try {
       const tanggal: any = req?.query?.tanggal || '';
-      const tanggal_mulai: any = req?.query?.tanggal_mulai || '';
-      const tanggal_selesai: any = req?.query?.tanggal_selesai || '';
-      const data = await service.getNonFormalLevelTwo(
-        tanggal,
-        tanggal_mulai,
-        tanggal_selesai,
-      );
+      const data = await service.getNonFormalLevelTwo(tanggal);
       return response.success(SUCCESS_RETRIEVED, data, res);
     } catch (err: any) {
+      if (err?.statusCode === 400) {
+        return response.failed(err.message, 400, res);
+      }
       return helper.catchError(`non formal level two: ${err?.message}`, 500, res);
     }
   }
@@ -714,15 +702,12 @@ export default class Controller {
   public async keuanganLevelTwo(req: Request, res: Response) {
     try {
       const tanggal: any = req?.query?.tanggal || '';
-      const tanggal_mulai: any = req?.query?.tanggal_mulai || '';
-      const tanggal_selesai: any = req?.query?.tanggal_selesai || '';
-      const data = await service.getKeuanganLevelTwo(
-        tanggal,
-        tanggal_mulai,
-        tanggal_selesai,
-      );
+      const data = await service.getKeuanganLevelTwo(tanggal);
       return response.success(SUCCESS_RETRIEVED, data, res);
     } catch (err: any) {
+      if (err?.statusCode === 400) {
+        return response.failed(err.message, 400, res);
+      }
       return helper.catchError(`keuangan level two: ${err?.message}`, 500, res);
     }
   }

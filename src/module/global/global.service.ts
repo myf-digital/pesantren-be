@@ -2660,11 +2660,7 @@ export default class Service {
     ];
   }
 
-  public async getSummaryExecutive(
-    tanggal?: string,
-    tanggal_mulai?: string,
-    tanggal_selesai?: string
-  ) {
+  public async getSummaryExecutive(tanggal?: string) {
     // Each pillar uses the snapshot defined by its level-two query.
     const pillars = [
       {
@@ -2691,6 +2687,7 @@ export default class Service {
         code: 'KEUANGAN',
       },
     ];
+    const tanggalDashboard = this.resolveTanggalDashboard(tanggal);
     const conn = await rawQuery.getConnection();
 
     const [pesantren, formal, nonFormal, keuangan] = await Promise.all(
@@ -2723,6 +2720,7 @@ export default class Service {
             replacements: {
               nama_pilar: pillar.name,
               kode_pilar: pillar.code,
+              tanggal: tanggalDashboard,
             },
           }
         );
@@ -3009,181 +3007,53 @@ export default class Service {
     };
   }
 
-  public async getKepesantrenanLevelTwo(
-    tanggal?: string,
-    tanggal_mulai?: string,
-    tanggal_selesai?: string
-  ) {
-    let dateFilter: any;
-    let dateTimeFilter: any;
-    let startD: string;
-    let endD: string;
-
-    if (tanggal_mulai && tanggal_selesai) {
-      dateFilter = { [Op.between]: [tanggal_mulai, tanggal_selesai] };
-      dateTimeFilter = {
-        [Op.between]: [
-          `${tanggal_mulai} 00:00:00`,
-          `${tanggal_selesai} 23:59:59`,
-        ],
-      };
-      startD = tanggal_mulai;
-      endD = tanggal_selesai;
-    } else {
-      const targetDate = tanggal || moment().tz(TIMEZONE).format('YYYY-MM-DD');
-      dateFilter = targetDate;
-      dateTimeFilter = {
-        [Op.between]: [`${targetDate} 00:00:00`, `${targetDate} 23:59:59`],
-      };
-      startD = targetDate;
-      endD = targetDate;
+  /**
+   * Tanggal dashboard level two (YYYY-MM-DD). Kosong -> NULL, sehingga query
+   * memakai default masing-masing (D-1, atau rekap terakhir untuk keuangan).
+   */
+  private resolveTanggalDashboard(tanggal?: string): string | null {
+    if (!tanggal) return null;
+    if (!moment(tanggal, 'YYYY-MM-DD', true).isValid()) {
+      throw Object.assign(new Error('tanggal harus berformat YYYY-MM-DD'), {
+        statusCode: 400,
+      });
     }
+    return tanggal;
+  }
 
+  private async runLevelTwoQuery(file: string, tanggal?: string) {
+    const replacements = { tanggal: this.resolveTanggalDashboard(tanggal) };
     const conn = await rawQuery.getConnection();
 
     const summaryQuery = fs.readFileSync(
-      path.join(process.cwd(), 'src/database/sql/kepesantrenan-level-two.sql'),
+      path.join(process.cwd(), 'src/database/sql', file),
       'utf8'
     );
 
     const levelTwoStats = await conn.query(summaryQuery, {
       type: QueryTypes.SELECT,
+      replacements,
     });
 
     return levelTwoStats[0];
   }
 
-  public async getFormalLevelTwo(
-    tanggal?: string,
-    tanggal_mulai?: string,
-    tanggal_selesai?: string
-  ) {
-    let dateFilter: any;
-    let dateTimeFilter: any;
-    let startD: string;
-    let endD: string;
-
-    if (tanggal_mulai && tanggal_selesai) {
-      dateFilter = { [Op.between]: [tanggal_mulai, tanggal_selesai] };
-      dateTimeFilter = {
-        [Op.between]: [
-          `${tanggal_mulai} 00:00:00`,
-          `${tanggal_selesai} 23:59:59`,
-        ],
-      };
-      startD = tanggal_mulai;
-      endD = tanggal_selesai;
-    } else {
-      const targetDate = tanggal || moment().tz(TIMEZONE).format('YYYY-MM-DD');
-      dateFilter = targetDate;
-      dateTimeFilter = {
-        [Op.between]: [`${targetDate} 00:00:00`, `${targetDate} 23:59:59`],
-      };
-      startD = targetDate;
-      endD = targetDate;
-    }
-
-    const conn = await rawQuery.getConnection();
-
-    const summaryQuery = fs.readFileSync(
-      path.join(process.cwd(), 'src/database/sql/formal-level-two.sql'),
-      'utf8'
-    );
-
-    const levelTwoStats = await conn.query(summaryQuery, {
-      type: QueryTypes.SELECT,
-    });
-
-    return levelTwoStats[0];
+  public async getKepesantrenanLevelTwo(tanggal?: string) {
+    return this.runLevelTwoQuery('kepesantrenan-level-two.sql', tanggal);
   }
 
-  public async getNonFormalLevelTwo(
-    tanggal?: string,
-    tanggal_mulai?: string,
-    tanggal_selesai?: string
-  ) {
-    let dateFilter: any;
-    let dateTimeFilter: any;
-    let startD: string;
-    let endD: string;
-
-    if (tanggal_mulai && tanggal_selesai) {
-      dateFilter = { [Op.between]: [tanggal_mulai, tanggal_selesai] };
-      dateTimeFilter = {
-        [Op.between]: [
-          `${tanggal_mulai} 00:00:00`,
-          `${tanggal_selesai} 23:59:59`,
-        ],
-      };
-      startD = tanggal_mulai;
-      endD = tanggal_selesai;
-    } else {
-      const targetDate = tanggal || moment().tz(TIMEZONE).format('YYYY-MM-DD');
-      dateFilter = targetDate;
-      dateTimeFilter = {
-        [Op.between]: [`${targetDate} 00:00:00`, `${targetDate} 23:59:59`],
-      };
-      startD = targetDate;
-      endD = targetDate;
-    }
-
-    const conn = await rawQuery.getConnection();
-
-    const summaryQuery = fs.readFileSync(
-      path.join(process.cwd(), 'src/database/sql/non-formal-level-two.sql'),
-      'utf8'
-    );
-
-    const levelTwoStats = await conn.query(summaryQuery, {
-      type: QueryTypes.SELECT,
-    });
-
-    return levelTwoStats[0];
+  public async getFormalLevelTwo(tanggal?: string) {
+    return this.runLevelTwoQuery('formal-level-two.sql', tanggal);
   }
 
-  public async getKeuanganLevelTwo(
-    tanggal?: string,
-    tanggal_mulai?: string,
-    tanggal_selesai?: string
-  ) {
-    let dateFilter: any;
-    let dateTimeFilter: any;
-    let startD: string;
-    let endD: string;
-
-    if (tanggal_mulai && tanggal_selesai) {
-      dateFilter = { [Op.between]: [tanggal_mulai, tanggal_selesai] };
-      dateTimeFilter = {
-        [Op.between]: [
-          `${tanggal_mulai} 00:00:00`,
-          `${tanggal_selesai} 23:59:59`,
-        ],
-      };
-      startD = tanggal_mulai;
-      endD = tanggal_selesai;
-    } else {
-      const targetDate = tanggal || moment().tz(TIMEZONE).format('YYYY-MM-DD');
-      dateFilter = targetDate;
-      dateTimeFilter = {
-        [Op.between]: [`${targetDate} 00:00:00`, `${targetDate} 23:59:59`],
-      };
-      startD = targetDate;
-      endD = targetDate;
-    }
-
-    const conn = await rawQuery.getConnection();
-
-    const summaryQuery = fs.readFileSync(
-      path.join(process.cwd(), 'src/database/sql/keuangan-level-two.sql'),
-      'utf8'
-    );
-
-    const levelTwoStats = await conn.query(summaryQuery, {
-      type: QueryTypes.SELECT,
-    });
-
-    return levelTwoStats[0];
+  public async getNonFormalLevelTwo(tanggal?: string) {
+    return this.runLevelTwoQuery('non-formal-level-two.sql', tanggal);
   }
+
+  public async getKeuanganLevelTwo(tanggal?: string) {
+    return this.runLevelTwoQuery('keuangan-level-two.sql', tanggal);
+  }
+
 }
 
 

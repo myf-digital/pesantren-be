@@ -1,10 +1,16 @@
 WITH
 --   0. PARAMETER DASHBOARD
+--      Tanggal dashboard: parameter :tanggal (YYYY-MM-DD), default D-1
+params_tanggal AS (
+  SELECT COALESCE(
+      CAST(:tanggal AS date),
+      (CURRENT_DATE - 1)::date
+  ) AS tanggal_dashboard),
 params AS (
   SELECT
-      (CURRENT_DATE - 1)::date  AS tanggal_dashboard,
-      (CURRENT_DATE - 30)::date AS tanggal_mulai_trend,
-      (CURRENT_DATE - 1)::date  AS tanggal_akhir_trend,
+      pt.tanggal_dashboard,
+      (pt.tanggal_dashboard - 29)::date AS tanggal_mulai_trend,
+      pt.tanggal_dashboard AS tanggal_akhir_trend,
       0.40::numeric AS bobot_kehadiran,
       0.35::numeric AS bobot_kebersihan,
       0.25::numeric AS bobot_kedisiplinan,
@@ -16,7 +22,8 @@ params AS (
       '#16A34A'::text AS warna_baik_sekali,
       '#84CC16'::text AS warna_baik,
       '#EAB308'::text AS warna_cukup,
-      '#DC2626'::text AS warna_kurang),
+      '#DC2626'::text AS warna_kurang
+  FROM params_tanggal pt),
 --   1. PARAMETER AREA KEBERSIHAN
 /* AREA UTAMA KEBERSIHAN
  1. Kamar Santri
@@ -56,6 +63,8 @@ santri_base AS (
   WHERE s.status = '1'
   ORDER BY
       s.id_santri,
+      pk.updated_at DESC NULLS LAST,
+      pk.created_at DESC NULLS LAST,
       pk.id_penempatan DESC NULLS LAST),
 --   3. ABSENSI D-1
 absensi_d1 AS (
@@ -114,12 +123,21 @@ kesehatan_d1 AS (
       ks.tempat_rujukan
   FROM kesehatan_santri ks
   CROSS JOIN params p
+  --   Periode sakit = tanggal_mulai_rawat s.d. akhir estimasi. Jika status sudah
+  --   Selesai, periode berakhir paling lambat pada tanggal penyelesaian
+  --   (updated_at), sehingga santri yang sembuh lebih awal tidak lagi dihitung sakit.
   WHERE p.tanggal_dashboard BETWEEN
           ks.tanggal_mulai_rawat::date
-          AND (ks.tanggal_mulai_rawat::date
-              +
-              (COALESCE(ks.estimasi_hari, 1) - 1)
-              * INTERVAL '1 day')::date
+          AND CASE
+              WHEN ks.progres_status::text = 'Selesai'
+              THEN LEAST(
+                  (ks.tanggal_mulai_rawat::date
+                      + (COALESCE(ks.estimasi_hari, 1) - 1) * INTERVAL '1 day')::date,
+                  GREATEST(ks.updated_at::date, ks.tanggal_mulai_rawat::date)
+              )
+              ELSE (ks.tanggal_mulai_rawat::date
+                  + (COALESCE(ks.estimasi_hari, 1) - 1) * INTERVAL '1 day')::date
+          END
     AND COALESCE(ks.is_deleted, FALSE) = FALSE
     AND ks.deleted_at IS NULL
   ORDER BY
@@ -127,27 +145,34 @@ kesehatan_d1 AS (
       ks.tanggal_mulai_rawat DESC,
       ks.id_kesehatan DESC),
 --   6. KASUS PELANGGARAN AKTIF PER SANTRI
+--   Kasus aktif = pelanggaran dengan status_progress 'Proses' dan tanggal_kejadian
+--   s.d. tanggal dashboard. Total poin tetap akumulasi semua kasus/remisi non-Batal.
 kasus_aktif_santri AS (
   SELECT
       k.id_santri,
       COUNT(*) FILTER (
           WHERE m.jenis = 'Pelanggaran'
+            AND k.status_progress = 'Proses'
       ) AS jumlah_kasus_aktif,
       COUNT(*) FILTER (
           WHERE m.jenis = 'Pelanggaran'
             AND m.kategori = 'Ringan'
+            AND k.status_progress = 'Proses'
       ) AS kasus_ringan,
       COUNT(*) FILTER (
           WHERE m.jenis = 'Pelanggaran'
             AND m.kategori = 'Sedang'
+            AND k.status_progress = 'Proses'
       ) AS kasus_sedang,
       COUNT(*) FILTER (
           WHERE m.jenis = 'Pelanggaran'
             AND m.kategori = 'Berat'
+            AND k.status_progress = 'Proses'
       ) AS kasus_berat,
       COUNT(*) FILTER (
           WHERE m.jenis = 'Pelanggaran'
             AND m.kategori = 'Sangat Berat'
+            AND k.status_progress = 'Proses'
       ) AS kasus_sangat_berat,
       COUNT(*) FILTER (
           WHERE m.jenis = 'Pelanggaran'
@@ -162,8 +187,10 @@ kasus_aktif_santri AS (
   INNER JOIN master_pelanggaran_remisi m
       ON m.id_pelanggaran_remisi =
          k.id_pelanggaran_remisi
+  CROSS JOIN params p
   WHERE k.deleted_at IS NULL
     AND k.status_progress <> 'Batal'
+    AND k.tanggal_kejadian::date <= p.tanggal_dashboard
   GROUP BY
       k.id_santri),
 --   7. BASE DATA DASHBOARD
@@ -312,7 +339,10 @@ kebersihan_total AS (
       ) AS jumlah_bersih,
       COUNT(*) FILTER (
           WHERE status_kondisi = 'KOTOR'
-      ) AS jumlah_kotor
+      ) AS jumlah_kotor,
+      COUNT(*) FILTER (
+          WHERE status_kondisi = 'RUSAK'
+      ) AS jumlah_rusak
   FROM kebersihan_d1),
 --   10. KEBERSIHAN PER CABANG
 kebersihan_cabang AS (
@@ -325,6 +355,9 @@ kebersihan_cabang AS (
       COUNT(*) FILTER (
           WHERE ki.status_kondisi = 'KOTOR'
       ) AS jumlah_kotor,
+      COUNT(*) FILTER (
+          WHERE ki.status_kondisi = 'RUSAK'
+      ) AS jumlah_rusak,
       ROUND(
           COUNT(*) FILTER (
               WHERE ki.status_kondisi = 'BERSIH'
@@ -347,6 +380,9 @@ kebersihan_area_total AS (
       COUNT(k.id_inspeksi) FILTER (
           WHERE k.status_kondisi = 'KOTOR'
       ) AS jumlah_kotor,
+      COUNT(k.id_inspeksi) FILTER (
+          WHERE k.status_kondisi = 'RUSAK'
+      ) AS jumlah_rusak,
       ROUND(
           COUNT(k.id_inspeksi) FILTER (
               WHERE k.status_kondisi = 'BERSIH'
@@ -372,6 +408,9 @@ kebersihan_area_cabang AS (
       COUNT(*) FILTER (
           WHERE k.status_kondisi = 'KOTOR'
       ) AS jumlah_kotor,
+      COUNT(*) FILTER (
+          WHERE k.status_kondisi = 'RUSAK'
+      ) AS jumlah_rusak,
       ROUND(
           COUNT(*) FILTER (
               WHERE k.status_kondisi = 'BERSIH'
@@ -397,7 +436,7 @@ kebersihan_prioritas_lokasi AS (
           WHEN lk.jenis_lokasi::text = 'Lorong'
               THEN 'Lorong Asrama'
           WHEN lk.jenis_lokasi::text IN (
-              'Lingkungan'
+              'Lingkungan', 'Taman', 'AreaUmum', 'Lahan', 'Lapangan', 'Parkiran'
           )
               THEN 'Lingkungan Asrama'
       END AS area_kebersihan,
@@ -408,13 +447,16 @@ kebersihan_prioritas_lokasi AS (
       COUNT(*) FILTER (
           WHERE ki.status_kondisi::text = 'KOTOR'
       ) AS jumlah_kotor,
+      COUNT(*) FILTER (
+          WHERE ki.status_kondisi::text = 'RUSAK'
+      ) AS jumlah_rusak,
       ROUND(
           COUNT(*) FILTER (
               WHERE ki.status_kondisi::text = 'BERSIH'
           )::numeric / NULLIF(COUNT(*), 0) * 100, 1
       ) AS persentase_kebersihan,
       COUNT(*) FILTER (
-          WHERE ki.status_kondisi::text = 'KOTOR'
+          WHERE ki.status_kondisi::text IN ('KOTOR', 'RUSAK')
             AND EXISTS (
                 SELECT 1
                 FROM public.kebersihan_temuan kt
@@ -435,7 +477,7 @@ kebersihan_prioritas_lokasi AS (
     )
   GROUP BY ki.id_lokasi, lk.nama_lokasi, lk.jenis_lokasi
   HAVING COUNT(*) FILTER (
-      WHERE ki.status_kondisi::text = 'KOTOR'
+      WHERE ki.status_kondisi::text IN ('KOTOR', 'RUSAK')
         AND EXISTS (
             SELECT 1
             FROM public.kebersihan_temuan kt
@@ -675,6 +717,8 @@ cabang_performa AS (
           AS jumlah_bersih_kebersihan,
       kc.jumlah_kotor
           AS jumlah_kotor_kebersihan,
+      kc.jumlah_rusak
+          AS jumlah_rusak_kebersihan,
       kc.persentase_kebersihan,
       --   KEDISIPLINAN
       CASE
@@ -700,19 +744,25 @@ cabang_performa AS (
 cabang_performa_final AS (
   SELECT
       cp.*,
-      CASE
-          WHEN cp.persentase_kebersihan IS NULL
-              THEN NULL
-          ELSE ROUND(
-              (cp.persentase_kehadiran
-                  * p.bobot_kehadiran)
-              +
-              (cp.persentase_kebersihan
-                  * p.bobot_kebersihan)
-              +
-              (cp.persentase_kedisiplinan
-                  * p.bobot_kedisiplinan),1)
-      END AS performa_total
+      -- Komponen yang kosong (mis. belum ada inspeksi kebersihan) dilewati dan
+      -- bobot komponen yang tersedia dinormalkan ulang. NULL jika semua kosong.
+      ROUND(
+          (
+              COALESCE(cp.persentase_kehadiran * p.bobot_kehadiran, 0)
+              + COALESCE(cp.persentase_kebersihan * p.bobot_kebersihan, 0)
+              + COALESCE(cp.persentase_kedisiplinan * p.bobot_kedisiplinan, 0)
+          )
+          / NULLIF(
+              CASE WHEN cp.persentase_kehadiran IS NOT NULL THEN p.bobot_kehadiran ELSE 0 END
+              + CASE WHEN cp.persentase_kebersihan IS NOT NULL THEN p.bobot_kebersihan ELSE 0 END
+              + CASE WHEN cp.persentase_kedisiplinan IS NOT NULL THEN p.bobot_kedisiplinan ELSE 0 END,
+              0),
+          1) AS performa_total,
+      (
+          CASE WHEN cp.persentase_kehadiran IS NOT NULL THEN p.bobot_kehadiran ELSE 0 END
+          + CASE WHEN cp.persentase_kebersihan IS NOT NULL THEN p.bobot_kebersihan ELSE 0 END
+          + CASE WHEN cp.persentase_kedisiplinan IS NOT NULL THEN p.bobot_kedisiplinan ELSE 0 END
+      ) AS bobot_tersedia
   FROM cabang_performa cp
   CROSS JOIN params p),
 --   16. AREA KEBERSIHAN PER CABANG JSON
@@ -727,6 +777,7 @@ area_cabang_json AS (
               'jumlah_inspeksi', COALESCE(x.jumlah_inspeksi, 0),
               'jumlah_bersih', COALESCE(x.jumlah_bersih, 0),
               'jumlah_kotor', COALESCE(x.jumlah_kotor, 0),
+              'jumlah_rusak', COALESCE(x.jumlah_rusak, 0),
               'persentase', x.persentase_kebersihan
           ) ORDER BY am.urutan
       ) AS area_json
@@ -820,22 +871,27 @@ kasus_total AS (
   SELECT
       COUNT(*) FILTER (
           WHERE m.jenis = 'Pelanggaran'
+            AND k.status_progress = 'Proses'
       ) AS total_kasus_aktif,
       COUNT(*) FILTER (
           WHERE m.jenis = 'Pelanggaran'
             AND m.kategori = 'Ringan'
+            AND k.status_progress = 'Proses'
       ) AS pelanggaran_ringan,
       COUNT(*) FILTER (
           WHERE m.jenis = 'Pelanggaran'
             AND m.kategori = 'Sedang'
+            AND k.status_progress = 'Proses'
       ) AS pelanggaran_sedang,
       COUNT(*) FILTER (
           WHERE m.jenis = 'Pelanggaran'
             AND m.kategori = 'Berat'
+            AND k.status_progress = 'Proses'
       ) AS pelanggaran_berat,
       COUNT(*) FILTER (
           WHERE m.jenis = 'Pelanggaran'
             AND m.kategori = 'Sangat Berat'
+            AND k.status_progress = 'Proses'
       ) AS pelanggaran_sangat_berat,
       COUNT(*) FILTER (
           WHERE m.jenis = 'Pelanggaran'
@@ -848,8 +904,10 @@ kasus_total AS (
   INNER JOIN master_pelanggaran_remisi m
       ON m.id_pelanggaran_remisi =
          k.id_pelanggaran_remisi
+  CROSS JOIN params p
   WHERE k.deleted_at IS NULL
-    AND k.status_progress <> 'Batal'),
+    AND k.status_progress <> 'Batal'
+    AND k.tanggal_kejadian::date <= p.tanggal_dashboard),
 --   22. DISIPLIN TOTAL
 disiplin_total AS (
   SELECT
@@ -869,13 +927,17 @@ disiplin_total AS (
           * 100,1) AS persentase_kedisiplinan
   FROM santri_dashboard),
 --   23. PERFORMA TOTAL
+-- Tanpa GROUP BY agar tetap menghasilkan 1 baris walau data santri kosong.
 performa_total AS (
   SELECT
-      ROUND(
-          SUM(sd.is_hadir)::numeric
-          /
-          NULLIF(COUNT(sd.id_santri), 0)
-          * 100,1) AS persentase_kehadiran,
+      (
+          SELECT ROUND(
+              SUM(sd.is_hadir)::numeric
+              /
+              NULLIF(COUNT(sd.id_santri), 0)
+              * 100,1)
+          FROM santri_dashboard sd
+      ) AS persentase_kehadiran,
       CASE
           WHEN kt.jumlah_inspeksi = 0
               THEN NULL
@@ -885,31 +947,31 @@ performa_total AS (
               NULLIF(kt.jumlah_inspeksi, 0)* 100,1)
       END AS persentase_kebersihan,
       dt.persentase_kedisiplinan
-  FROM santri_dashboard sd
-  CROSS JOIN kebersihan_total kt
-  CROSS JOIN disiplin_total dt
-  GROUP BY
-      kt.jumlah_inspeksi,
-      kt.jumlah_bersih,
-      dt.persentase_kedisiplinan),
+  FROM kebersihan_total kt
+  CROSS JOIN disiplin_total dt),
 --   24. PERFORMA FINAL
 performa_final AS (
   SELECT
       pt.*,
-      CASE
-          WHEN pt.persentase_kehadiran IS NULL
-            OR pt.persentase_kebersihan IS NULL
-            OR pt.persentase_kedisiplinan IS NULL
-              THEN NULL
-          ELSE ROUND((pt.persentase_kehadiran
-                  * p.bobot_kehadiran)
-              +
-              (pt.persentase_kebersihan
-                  * p.bobot_kebersihan)
-              +
-              (pt.persentase_kedisiplinan
-                  * p.bobot_kedisiplinan),1)
-      END AS performa_total
+      -- Komponen yang kosong (mis. belum ada inspeksi kebersihan) dilewati dan
+      -- bobot komponen yang tersedia dinormalkan ulang. NULL jika semua kosong.
+      ROUND(
+          (
+              COALESCE(pt.persentase_kehadiran * p.bobot_kehadiran, 0)
+              + COALESCE(pt.persentase_kebersihan * p.bobot_kebersihan, 0)
+              + COALESCE(pt.persentase_kedisiplinan * p.bobot_kedisiplinan, 0)
+          )
+          / NULLIF(
+              CASE WHEN pt.persentase_kehadiran IS NOT NULL THEN p.bobot_kehadiran ELSE 0 END
+              + CASE WHEN pt.persentase_kebersihan IS NOT NULL THEN p.bobot_kebersihan ELSE 0 END
+              + CASE WHEN pt.persentase_kedisiplinan IS NOT NULL THEN p.bobot_kedisiplinan ELSE 0 END,
+              0),
+          1) AS performa_total,
+      (
+          CASE WHEN pt.persentase_kehadiran IS NOT NULL THEN p.bobot_kehadiran ELSE 0 END
+          + CASE WHEN pt.persentase_kebersihan IS NOT NULL THEN p.bobot_kebersihan ELSE 0 END
+          + CASE WHEN pt.persentase_kedisiplinan IS NOT NULL THEN p.bobot_kedisiplinan ELSE 0 END
+      ) AS bobot_tersedia
   FROM performa_total pt
   CROSS JOIN params p),
 --   25. STATUS PERFORMA
@@ -1048,6 +1110,8 @@ cabang_json AS (
                   cpf.jumlah_bersih_kebersihan,
               'jumlah_kotor_kebersihan',
                   cpf.jumlah_kotor_kebersihan,
+              'jumlah_rusak_kebersihan',
+                  cpf.jumlah_rusak_kebersihan,
               'persentase_kebersihan',
                   cpf.persentase_kebersihan,
               'kasus_aktif',
@@ -1066,6 +1130,8 @@ cabang_json AS (
                   cpf.persentase_kedisiplinan,
               'performa_total',
                   cpf.performa_total,
+              'bobot_tersedia',
+                  cpf.bobot_tersedia,
               'area_kebersihan',
                   COALESCE(
                       acj.area_json,
@@ -1088,6 +1154,8 @@ kebersihan_area_json AS (
                   kat.jumlah_bersih,
               'jumlah_kotor',
                   kat.jumlah_kotor,
+              'jumlah_rusak',
+                  kat.jumlah_rusak,
               'persentase',
                   kat.persentase_kebersihan)
           ORDER BY kat.urutan
@@ -1117,6 +1185,8 @@ kebersihan_prioritas_json AS (
                       x.jumlah_bersih,
                   'jumlah_kotor',
                       x.jumlah_kotor,
+                  'jumlah_rusak',
+                      x.jumlah_rusak,
                   'inspeksi_perlu_tindak_lanjut',
                       x.inspeksi_perlu_tindak_lanjut,
                   'persentase_kebersihan',
@@ -1215,6 +1285,8 @@ SELECT
       AS jumlah_bersih_kebersihan,
   ktb.jumlah_kotor
       AS jumlah_kotor_kebersihan,
+  ktb.jumlah_rusak
+      AS jumlah_rusak_kebersihan,
   pf.persentase_kebersihan
       AS persentase_kebersihan,
   -- KEDISIPLINAN SCALAR
@@ -1297,6 +1369,8 @@ SELECT
           p.bobot_kedisiplinan,
       'performa_total',
           pf.performa_total,
+      'bobot_tersedia',
+          pf.bobot_tersedia,
       'status',
           ps.status_performa,
       'warna',
@@ -1349,6 +1423,8 @@ SELECT
           ktb.jumlah_bersih,
       'jumlah_kotor',
           ktb.jumlah_kotor,
+      'jumlah_rusak',
+          ktb.jumlah_rusak,
       'persentase_kebersihan',
           pf.persentase_kebersihan
   ) AS kebersihan,
