@@ -497,6 +497,24 @@ export default class Controller {
     }
   }
 
+  public async detailPetugas(req: Request, res: Response) {
+    try {
+      const rows = await repository.detailPetugas({
+        id_petugas: req?.params?.id_petugas,
+        tanggal_awal: req?.query?.tanggal_awal || '',
+        tanggal_akhir: req?.query?.tanggal_akhir || '',
+      });
+
+      return response.success(SUCCESS_RETRIEVED, rows || [], res);
+    } catch (err: any) {
+      return helper.catchError(
+        `kebersihan inspeksi detail petugas: ${err?.message}`,
+        500,
+        res
+      );
+    }
+  }
+
   public async exportPetugas(req: Request, res: Response) {
     try {
       const query = {
