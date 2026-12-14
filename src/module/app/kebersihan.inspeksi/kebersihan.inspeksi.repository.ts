@@ -537,6 +537,86 @@ export default class Repository {
 
     return { count, rows };
   }
+
+  // Detail per tanggal & slot satu petugas (untuk kalender laporan petugas).
+  // Satu baris per jadwal slot; bila slot diinspeksi di beberapa lokasi, muncul satu baris per inspeksi.
+  public async detailPetugas(data: any) {
+    const conn = await rawQuery.getConnection();
+    const userContext = getUserContextData();
+    const idCabangFilter = userContext?.id_cabang
+      ? 'AND jik.id_cabang = :id_cabang'
+      : '';
+    const idCabangKiFilter = userContext?.id_cabang
+      ? 'AND ki.id_cabang = :id_cabang'
+      : '';
+
+    const replacements: any = {
+      id_petugas: data?.id_petugas,
+      startperiod: moment(data?.tanggal_awal).format('YYYY-MM-DD'),
+      endperiod: moment(data?.tanggal_akhir).format('YYYY-MM-DD'),
+      ...(userContext?.id_cabang ? { id_cabang: userContext.id_cabang } : {}),
+    };
+
+    const q = `
+    WITH tanggal AS (
+      SELECT generate_series(
+          DATE :startperiod,
+          DATE :endperiod,
+          INTERVAL '1 day'
+      )::date AS tanggal
+    ),
+    jadwal AS (
+        SELECT DISTINCT
+            t.tanggal,
+            jik.kode_slot
+        FROM tanggal t
+        JOIN jadwal_inspeksi_kebersihan jik
+          ON jik.hari = EXTRACT(ISODOW FROM t.tanggal)
+        WHERE jik.is_active = true
+          AND jik.id_petugas = :id_petugas
+          ${idCabangFilter}
+    ),
+    temuan AS (
+        SELECT
+            kt.id_inspeksi,
+            COUNT(*) AS jumlah_temuan
+        FROM kebersihan_temuan kt
+        GROUP BY kt.id_inspeksi
+    )
+    SELECT
+        TO_CHAR(j.tanggal, 'YYYY-MM-DD') AS tanggal,
+        j.kode_slot,
+        msw.jam_mulai,
+        msw.jam_selesai,
+        ki.id_inspeksi,
+        ki.waktu,
+        ki.status_kondisi,
+        ki.catatan_umum,
+        l.nama_lokasi,
+        COALESCE(t.jumlah_temuan, 0)::int AS jumlah_temuan
+    FROM jadwal j
+    LEFT JOIN master_slot_waktu msw
+          ON msw.kode_slot::text = j.kode_slot::text
+    LEFT JOIN kebersihan_inspeksi ki
+          ON ki.tanggal = j.tanggal
+          AND ki.kode_slot::text = j.kode_slot::text
+          AND ki.id_petugas = :id_petugas
+          ${idCabangKiFilter}
+    LEFT JOIN lokasi l
+          ON l.id_lokasi = ki.id_lokasi
+    LEFT JOIN temuan t
+          ON t.id_inspeksi = ki.id_inspeksi
+    ORDER BY
+        j.tanggal,
+        msw.jam_mulai NULLS LAST,
+        j.kode_slot
+    `;
+
+    return conn.query(q, {
+      type: QueryTypes.SELECT,
+      replacements,
+    });
+  }
 }
 
 export const repository = new Repository();

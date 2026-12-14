@@ -771,6 +771,10 @@ router.put(
 router.delete('/kebersihan-inspeksi/:id', kebersihanInspeksi.delete);
 router.post('/kebersihan-inspeksi/export', kebersihanInspeksi.export);
 router.get('/kebersihan-inspeksi-petugas', kebersihanInspeksi.indexPetugas);
+router.get(
+  '/kebersihan-inspeksi-petugas/:id_petugas/detail',
+  kebersihanInspeksi.detailPetugas
+);
 router.post(
   '/kebersihan-inspeksi-petugas/export',
   kebersihanInspeksi.exportPetugas
