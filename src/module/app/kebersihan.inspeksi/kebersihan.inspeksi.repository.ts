@@ -10,6 +10,7 @@ import KebersihanTemuan from '../kebersihan.temuan/kebersihan.temuan.model';
 import { rawQuery } from '../../../helpers/rawQuery';
 import moment from 'moment';
 import { getUserContextData } from '../../../context/userContext';
+import { TIMEZONE } from '../../../utils/constant';
 
 export default class Repository {
   public list(data: any) {
@@ -287,117 +288,105 @@ export default class Repository {
     });
   }
 
-  public async indexPetugasList(data: any) {
-    const conn = await rawQuery.getConnection();
+  // Sumber data tunggal laporan petugas (tabel, export, dan modal kalender).
+  // Inspeksi hanya dihitung bila cocok dengan jadwal: petugas, tanggal, dan slot yang sama.
+  // status_slot per slot terjadwal:
+  // - INSPEKSI       : ada inspeksi yang cocok
+  // - TIDAK_INSPEKSI : slot sudah lewat tanpa inspeksi
+  // - TERJADWAL      : slot belum lewat dan belum diinspeksi
+  private petugasBaseQuery(data: any) {
     const userContext = getUserContextData();
-    const idCabangFilter = userContext?.id_cabang
-      ? 'AND jik.id_cabang = :id_cabang'
-      : '';
-    const idCabangKiFilter = userContext?.id_cabang
-      ? 'AND ki.id_cabang = :id_cabang'
-      : '';
+    const idCabang = userContext?.id_cabang;
 
     const replacements: any = {
       startperiod: moment(data?.tanggal_awal).format('YYYY-MM-DD'),
       endperiod: moment(data?.tanggal_akhir).format('YYYY-MM-DD'),
-      ...(userContext?.id_cabang ? { id_cabang: userContext.id_cabang } : {}),
+      timezone: TIMEZONE,
+      ...(idCabang ? { id_cabang: idCabang } : {}),
     };
 
-    let whereClause = '';
+    const filters: string[] = [];
+    if (idCabang) filters.push('AND jik.id_cabang = :id_cabang');
+    if (data?.id_petugas) {
+      replacements.id_petugas = data.id_petugas;
+      filters.push('AND jik.id_petugas = :id_petugas');
+    }
     if (data?.keyword) {
       replacements.keyword = `%${data.keyword.toLowerCase()}%`;
-      whereClause = `WHERE LOWER(j.nama_lengkap) LIKE :keyword`;
+      filters.push('AND LOWER(p.nama_lengkap) LIKE :keyword');
     }
 
-    const q = `
-      WITH tanggal AS (
+    const cte = `
+    WITH tanggal AS (
         SELECT generate_series(
             DATE :startperiod,
             DATE :endperiod,
             INTERVAL '1 day'
         )::date AS tanggal
-      ),
-      jadwal AS (
-          SELECT
-              t.tanggal,
-              jik.id_petugas,
-              p.nama_lengkap,
-              jik.kode_slot
-          FROM tanggal t
-          JOIN jadwal_inspeksi_kebersihan jik
-            ON jik.hari = EXTRACT(ISODOW FROM t.tanggal)
-          JOIN pegawai p
-            ON p.id_pegawai = jik.id_petugas
-          WHERE jik.is_active = true
-            ${idCabangFilter}
-      ),
-      temuan AS (
-          SELECT
-              kt.id_inspeksi,
-              COUNT(*) AS jumlah_temuan
-          FROM kebersihan_temuan kt
-          GROUP BY kt.id_inspeksi
-      )
-      SELECT
-          j.id_petugas,
-          j.nama_lengkap,
+    ),
+    jadwal AS (
+        SELECT DISTINCT
+            t.tanggal,
+            jik.id_petugas,
+            p.nama_lengkap,
+            jik.kode_slot,
+            msw.jam_mulai,
+            msw.jam_selesai,
+            (NOW() AT TIME ZONE :timezone) >= CASE
+                WHEN msw.jam_selesai IS NULL
+                  THEN t.tanggal + INTERVAL '1 day'
+                WHEN msw.jam_selesai <= msw.jam_mulai
+                  THEN t.tanggal + msw.jam_selesai + INTERVAL '1 day'
+                ELSE t.tanggal + msw.jam_selesai
+            END AS sudah_lewat
+        FROM tanggal t
+        JOIN jadwal_inspeksi_kebersihan jik
+          ON jik.hari = EXTRACT(ISODOW FROM t.tanggal)
+        JOIN pegawai p
+          ON p.id_pegawai = jik.id_petugas
+        LEFT JOIN master_slot_waktu msw
+          ON msw.kode_slot::text = jik.kode_slot::text
+        WHERE jik.is_active = true
+          ${filters.join('\n          ')}
+    ),
+    temuan AS (
+        SELECT
+            kt.id_inspeksi,
+            COUNT(*) AS jumlah_temuan
+        FROM kebersihan_temuan kt
+        GROUP BY kt.id_inspeksi
+    ),
+    detail AS (
+        SELECT
+            j.*,
+            ki.id_inspeksi,
+            ki.id_lokasi,
+            ki.waktu,
+            ki.status_kondisi,
+            ki.catatan_umum,
+            COALESCE(t.jumlah_temuan, 0)::int AS jumlah_temuan,
+            CASE
+                WHEN ki.id_inspeksi IS NOT NULL THEN 'INSPEKSI'
+                WHEN j.sudah_lewat THEN 'TIDAK_INSPEKSI'
+                ELSE 'TERJADWAL'
+            END AS status_slot
+        FROM jadwal j
+        LEFT JOIN kebersihan_inspeksi ki
+          ON ki.tanggal = j.tanggal
+          AND ki.kode_slot::text = j.kode_slot::text
+          AND ki.id_petugas = j.id_petugas
+          ${idCabang ? 'AND ki.id_cabang = :id_cabang' : ''}
+        LEFT JOIN temuan t
+          ON t.id_inspeksi = ki.id_inspeksi
+    )`;
 
-          COUNT(DISTINCT (j.tanggal, j.kode_slot, j.id_petugas)) AS total_jadwal,
-
-          COUNT(DISTINCT (j.tanggal, j.kode_slot, j.id_petugas)) FILTER (WHERE ki.id_inspeksi IS NOT NULL) AS inspeksi,
-
-          COUNT(DISTINCT (j.tanggal, j.kode_slot, j.id_petugas)) FILTER (WHERE ki.id_inspeksi IS NULL) AS tidak_inspeksi,
-
-          COALESCE(SUM(t.jumlah_temuan), 0) AS total_temuan
-
-      FROM jadwal j
-      LEFT JOIN kebersihan_inspeksi ki
-            ON ki.tanggal = j.tanggal
-            AND ki.kode_slot::text = j.kode_slot::text
-            AND ki.id_petugas = j.id_petugas
-            ${idCabangKiFilter}
-
-      LEFT JOIN temuan t
-            ON t.id_inspeksi = ki.id_inspeksi
-
-      ${whereClause}
-      GROUP BY
-          j.id_petugas,
-          j.nama_lengkap
-
-      ORDER BY
-          j.nama_lengkap
-        `;
-
-    const rows = await conn.query(q, {
-      type: QueryTypes.SELECT,
-      replacements,
-    });
-
-    return rows;
+    return { cte, replacements };
   }
 
-  public async indexPetugas(data: any) {
+  // Rekap per petugas. Satu slot bisa punya beberapa inspeksi (beda lokasi), jadi dihitung DISTINCT.
+  public async indexPetugasList(data: any) {
     const conn = await rawQuery.getConnection();
-    const userContext = getUserContextData();
-    const idCabangFilter = userContext?.id_cabang
-      ? 'AND jik.id_cabang = :id_cabang'
-      : '';
-    const idCabangKiFilter = userContext?.id_cabang
-      ? 'AND ki.id_cabang = :id_cabang'
-      : '';
-
-    const replacements: any = {
-      startperiod: moment(data?.tanggal_awal).format('YYYY-MM-DD'),
-      endperiod: moment(data?.tanggal_akhir).format('YYYY-MM-DD'),
-      ...(userContext?.id_cabang ? { id_cabang: userContext.id_cabang } : {}),
-    };
-
-    let whereClause = '';
-    if (data?.keyword) {
-      replacements.keyword = `%${data.keyword.toLowerCase()}%`;
-      whereClause = `WHERE LOWER(j.nama_lengkap) LIKE :keyword`;
-    }
+    const { cte, replacements } = this.petugasBaseQuery(data);
 
     const limitOffset = [
       data?.limit != null ? `LIMIT ${data.limit}` : null,
@@ -407,133 +396,42 @@ export default class Repository {
       .join(' ');
 
     const q = `
-    WITH tanggal AS (
-      SELECT generate_series(
-          DATE :startperiod,
-          DATE :endperiod,
-          INTERVAL '1 day'
-      )::date AS tanggal
-    ),
-    jadwal AS (
-        SELECT
-            t.tanggal,
-            jik.id_petugas,
-            p.nama_lengkap,
-            jik.kode_slot
-        FROM tanggal t
-        JOIN jadwal_inspeksi_kebersihan jik
-          ON jik.hari = EXTRACT(ISODOW FROM t.tanggal)
-        JOIN pegawai p
-          ON p.id_pegawai = jik.id_petugas
-        WHERE jik.is_active = true
-          ${idCabangFilter}
-    ),
-    temuan AS (
-        SELECT
-            kt.id_inspeksi,
-            COUNT(*) AS jumlah_temuan
-        FROM kebersihan_temuan kt
-        GROUP BY kt.id_inspeksi
-    )
+    ${cte}
     SELECT
-        j.id_petugas,
-        j.nama_lengkap,
-
-        COUNT(DISTINCT (j.tanggal, j.kode_slot, j.id_petugas)) AS total_jadwal,
-
-        COUNT(DISTINCT (j.tanggal, j.kode_slot, j.id_petugas)) FILTER (WHERE ki.id_inspeksi IS NOT NULL) AS inspeksi,
-
-        COUNT(DISTINCT (j.tanggal, j.kode_slot, j.id_petugas)) FILTER (WHERE ki.id_inspeksi IS NULL) AS tidak_inspeksi,
-
-        COALESCE(SUM(t.jumlah_temuan), 0) AS total_temuan
-
-    FROM jadwal j
-    LEFT JOIN kebersihan_inspeksi ki
-          ON ki.tanggal = j.tanggal
-          AND ki.kode_slot::text = j.kode_slot::text
-          AND ki.id_petugas = j.id_petugas
-          ${idCabangKiFilter}
-
-    LEFT JOIN temuan t
-          ON t.id_inspeksi = ki.id_inspeksi
-    ${whereClause}
+        d.id_petugas,
+        d.nama_lengkap,
+        COUNT(DISTINCT (d.tanggal, d.kode_slot)) AS total_jadwal,
+        COUNT(DISTINCT (d.tanggal, d.kode_slot)) FILTER (WHERE d.status_slot = 'INSPEKSI') AS inspeksi,
+        COUNT(DISTINCT (d.tanggal, d.kode_slot)) FILTER (WHERE d.status_slot = 'TIDAK_INSPEKSI') AS tidak_inspeksi,
+        COALESCE(SUM(d.jumlah_temuan), 0) AS total_temuan
+    FROM detail d
     GROUP BY
-        j.id_petugas,
-        j.nama_lengkap
-
+        d.id_petugas,
+        d.nama_lengkap
     ORDER BY
-        j.nama_lengkap
-      ${limitOffset}
-      `;
+        d.nama_lengkap,
+        d.id_petugas
+    ${limitOffset}
+    `;
 
-    const rows = await conn.query(q, {
+    return conn.query(q, {
       type: QueryTypes.SELECT,
       replacements,
     });
+  }
 
-    const countQuery = `
-    SELECT COUNT(*)::int AS count
-    FROM (
-        WITH tanggal AS (
-      SELECT generate_series(
-          DATE :startperiod,
-          DATE :endperiod,
-          INTERVAL '1 day'
-      )::date AS tanggal
-    ),
-    jadwal AS (
-        SELECT
-            t.tanggal,
-            jik.id_petugas,
-            p.nama_lengkap,
-            jik.kode_slot
-        FROM tanggal t
-        JOIN jadwal_inspeksi_kebersihan jik
-          ON jik.hari = EXTRACT(ISODOW FROM t.tanggal)
-        JOIN pegawai p
-          ON p.id_pegawai = jik.id_petugas
-        WHERE jik.is_active = true
-          ${idCabangFilter}
-    ),
-    temuan AS (
-        SELECT
-            kt.id_inspeksi,
-            COUNT(*) AS jumlah_temuan
-        FROM kebersihan_temuan kt
-        GROUP BY kt.id_inspeksi
-    )
-    SELECT
-        j.id_petugas,
-        j.nama_lengkap,
+  public async indexPetugas(data: any) {
+    const conn = await rawQuery.getConnection();
+    const rows = await this.indexPetugasList(data);
+    const { cte, replacements } = this.petugasBaseQuery(data);
 
-        COUNT(*) AS total_jadwal,
-
-        COUNT(ki.id_inspeksi) AS inspeksi,
-
-        COUNT(*) - COUNT(ki.id_inspeksi) AS tidak_inspeksi,
-
-        COALESCE(SUM(t.jumlah_temuan), 0) AS total_temuan
-
-    FROM jadwal j
-    LEFT JOIN kebersihan_inspeksi ki
-          ON ki.tanggal = j.tanggal
-          AND ki.kode_slot::text = j.kode_slot::text
-          AND ki.id_petugas = j.id_petugas
-          ${idCabangKiFilter}
-
-    LEFT JOIN temuan t
-          ON t.id_inspeksi = ki.id_inspeksi
-    ${whereClause}
-    GROUP BY
-        j.id_petugas,
-        j.nama_lengkap
-    ) x
-    `;
-
-    const [{ count }] = (await conn.query(countQuery, {
-      type: QueryTypes.SELECT,
-      replacements,
-    })) as any[];
+    const [{ count }] = (await conn.query(
+      `${cte} SELECT COUNT(DISTINCT j.id_petugas)::int AS count FROM jadwal j`,
+      {
+        type: QueryTypes.SELECT,
+        replacements,
+      }
+    )) as any[];
 
     return { count, rows };
   }
@@ -542,74 +440,29 @@ export default class Repository {
   // Satu baris per jadwal slot; bila slot diinspeksi di beberapa lokasi, muncul satu baris per inspeksi.
   public async detailPetugas(data: any) {
     const conn = await rawQuery.getConnection();
-    const userContext = getUserContextData();
-    const idCabangFilter = userContext?.id_cabang
-      ? 'AND jik.id_cabang = :id_cabang'
-      : '';
-    const idCabangKiFilter = userContext?.id_cabang
-      ? 'AND ki.id_cabang = :id_cabang'
-      : '';
-
-    const replacements: any = {
-      id_petugas: data?.id_petugas,
-      startperiod: moment(data?.tanggal_awal).format('YYYY-MM-DD'),
-      endperiod: moment(data?.tanggal_akhir).format('YYYY-MM-DD'),
-      ...(userContext?.id_cabang ? { id_cabang: userContext.id_cabang } : {}),
-    };
+    const { cte, replacements } = this.petugasBaseQuery(data);
 
     const q = `
-    WITH tanggal AS (
-      SELECT generate_series(
-          DATE :startperiod,
-          DATE :endperiod,
-          INTERVAL '1 day'
-      )::date AS tanggal
-    ),
-    jadwal AS (
-        SELECT DISTINCT
-            t.tanggal,
-            jik.kode_slot
-        FROM tanggal t
-        JOIN jadwal_inspeksi_kebersihan jik
-          ON jik.hari = EXTRACT(ISODOW FROM t.tanggal)
-        WHERE jik.is_active = true
-          AND jik.id_petugas = :id_petugas
-          ${idCabangFilter}
-    ),
-    temuan AS (
-        SELECT
-            kt.id_inspeksi,
-            COUNT(*) AS jumlah_temuan
-        FROM kebersihan_temuan kt
-        GROUP BY kt.id_inspeksi
-    )
+    ${cte}
     SELECT
-        TO_CHAR(j.tanggal, 'YYYY-MM-DD') AS tanggal,
-        j.kode_slot,
-        msw.jam_mulai,
-        msw.jam_selesai,
-        ki.id_inspeksi,
-        ki.waktu,
-        ki.status_kondisi,
-        ki.catatan_umum,
+        TO_CHAR(d.tanggal, 'YYYY-MM-DD') AS tanggal,
+        d.kode_slot,
+        d.jam_mulai,
+        d.jam_selesai,
+        d.status_slot,
+        d.id_inspeksi,
+        d.waktu,
+        d.status_kondisi,
+        d.catatan_umum,
         l.nama_lokasi,
-        COALESCE(t.jumlah_temuan, 0)::int AS jumlah_temuan
-    FROM jadwal j
-    LEFT JOIN master_slot_waktu msw
-          ON msw.kode_slot::text = j.kode_slot::text
-    LEFT JOIN kebersihan_inspeksi ki
-          ON ki.tanggal = j.tanggal
-          AND ki.kode_slot::text = j.kode_slot::text
-          AND ki.id_petugas = :id_petugas
-          ${idCabangKiFilter}
+        d.jumlah_temuan
+    FROM detail d
     LEFT JOIN lokasi l
-          ON l.id_lokasi = ki.id_lokasi
-    LEFT JOIN temuan t
-          ON t.id_inspeksi = ki.id_inspeksi
+      ON l.id_lokasi = d.id_lokasi
     ORDER BY
-        j.tanggal,
-        msw.jam_mulai NULLS LAST,
-        j.kode_slot
+        d.tanggal,
+        d.jam_mulai NULLS LAST,
+        d.kode_slot
     `;
 
     return conn.query(q, {
