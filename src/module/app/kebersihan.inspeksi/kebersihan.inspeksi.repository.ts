@@ -12,6 +12,18 @@ import moment from 'moment';
 import { getUserContextData } from '../../../context/userContext';
 import { TIMEZONE } from '../../../utils/constant';
 
+// Syarat SQL "slot sudah lewat", dipakai bersama oleh laporan, dashboard, dan monitoring.
+// Butuh replacement :timezone. Slot tanpa jam dianggap selesai di akhir hari, dan slot
+// yang melewati tengah malam (mis. 22:00 - 02:00) selesai keesokan harinya.
+export const slotSudahLewatSql = (tanggal: string, slot: string) => `
+            (NOW() AT TIME ZONE :timezone) >= CASE
+                WHEN ${slot}.jam_selesai IS NULL
+                  THEN ${tanggal} + INTERVAL '1 day'
+                WHEN ${slot}.jam_selesai <= ${slot}.jam_mulai
+                  THEN ${tanggal} + ${slot}.jam_selesai + INTERVAL '1 day'
+                ELSE ${tanggal} + ${slot}.jam_selesai
+            END`;
+
 export default class Repository {
   public list(data: any) {
     let query: any = {
@@ -337,13 +349,7 @@ export default class Repository {
             jik.kode_slot,
             msw.jam_mulai,
             msw.jam_selesai,
-            (NOW() AT TIME ZONE :timezone) >= CASE
-                WHEN msw.jam_selesai IS NULL
-                  THEN t.tanggal + INTERVAL '1 day'
-                WHEN msw.jam_selesai <= msw.jam_mulai
-                  THEN t.tanggal + msw.jam_selesai + INTERVAL '1 day'
-                ELSE t.tanggal + msw.jam_selesai
-            END AS sudah_lewat
+            (${slotSudahLewatSql('t.tanggal', 'msw')}) AS sudah_lewat
         FROM tanggal t
         JOIN jadwal_inspeksi_kebersihan jik
           ON jik.hari = EXTRACT(ISODOW FROM t.tanggal)

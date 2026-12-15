@@ -2,6 +2,7 @@ import { QueryTypes } from "sequelize";
 import { sequelize } from "../../../database/connection";
 import moment from 'moment-timezone';
 import { TIMEZONE } from "../../../utils/constant";
+import { slotSudahLewatSql } from "../kebersihan.inspeksi/kebersihan.inspeksi.repository";
 
 function getHariIndonesia(tanggal: string): string {
     const days = ['Minggu', 'Senin', 'Selasa', 'Rabu', 'Kamis', 'Jumat', 'Sabtu'];
@@ -686,19 +687,8 @@ export default class LaporanPresensiRepository {
           LEFT JOIN kebersihan_inspeksi ki 
             ON ki.tanggal = :tanggal
             AND ki.id_petugas = jik.id_petugas
-            AND (
-              ki.id_jadwal = jik.id_jadwal
-              OR ki.kode_slot::text = jik.kode_slot::text
-              OR (
-                msw.jam_mulai IS NOT NULL
-                AND msw.jam_selesai IS NOT NULL
-                AND ki.waktu IS NOT NULL
-                AND (
-                  (msw.jam_mulai <= msw.jam_selesai AND ki.waktu BETWEEN msw.jam_mulai AND msw.jam_selesai)
-                  OR (msw.jam_mulai > msw.jam_selesai AND (ki.waktu >= msw.jam_mulai OR ki.waktu <= msw.jam_selesai))
-                )
-              )
-            )
+            AND ki.kode_slot::text = jik.kode_slot::text
+            AND (:id_cabang IS NULL OR ki.id_cabang = :id_cabang)
 
         LEFT JOIN perizinan_santri ps
             ON peg.id_pegawai = ps.id_pegawai
@@ -719,6 +709,9 @@ export default class LaporanPresensiRepository {
             
             AND ki.id_inspeksi IS NULL
 
+            -- Aturan sama dengan laporan petugas: hanya slot yang sudah lewat
+            AND ${slotSudahLewatSql('DATE :tanggal', 'msw')}
+
             AND ps.id_izin IS NULL
             
           ORDER BY 
@@ -729,6 +722,7 @@ export default class LaporanPresensiRepository {
           replacements: { 
             tanggal: tanggal,
             hari: hariTarget,
+            timezone: TIMEZONE,
             id_cabang: idCabang || null
           },
           type: QueryTypes.SELECT,
