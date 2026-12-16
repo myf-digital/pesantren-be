@@ -10,7 +10,8 @@ export class RapotSantri extends Model {
   declare id_santri: string;
   declare tahun_ajaran: string;
   declare semester: string;
-  declare file_rapot: string;
+  declare file_rapot: string | null;
+  declare file_rapot_mda: string | null;
   declare status: 'Aktif' | 'Arsip';
   declare created_by: string;
   declare updated_by: string | null;
@@ -46,7 +47,7 @@ export function initRapotSantri(sequelize: Sequelize) {
       },
       file_rapot: {
         type: DataTypes.STRING,
-        allowNull: false,
+        allowNull: true,
       },
       file_rapot_mda: {
         type: DataTypes.STRING,

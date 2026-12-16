@@ -18,6 +18,13 @@ import {
   TIMEZONE,
 } from '../../../utils/constant';
 
+const normalizeFileValue = (value: unknown): string | null => {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  if (!trimmed || trimmed === 'null' || trimmed === 'undefined') return null;
+  return trimmed;
+};
+
 const generateDataExcel = (sheet: any, details: any, baseUrl: string) => {
   sheet.addRow([
     'No',
@@ -183,6 +190,57 @@ export default class Controller {
         return response.failed('semester is required', 422, res);
       }
 
+      const rawFileFormal = req?.files?.file_rapot;
+      const uploadedFileFormal = Array.isArray(rawFileFormal)
+        ? rawFileFormal[0]
+        : rawFileFormal;
+
+      const rawFileMda = req?.files?.file_rapot_mda;
+      const uploadedFileMda = Array.isArray(rawFileMda)
+        ? rawFileMda[0]
+        : rawFileMda;
+
+      let file_rapot: string | null = normalizeFileValue(req?.body?.file_rapot);
+      let file_rapot_mda: string | null = normalizeFileValue(
+        req?.body?.file_rapot_mda
+      );
+
+      if (
+        !uploadedFileFormal &&
+        !uploadedFileMda &&
+        !file_rapot &&
+        !file_rapot_mda
+      ) {
+        if (trx) await trx.rollback();
+        return response.failed(
+          'Minimal salah satu file rapor (Kelas Formal / Kelas MDA) wajib diunggah',
+          422,
+          res
+        );
+      }
+
+      if (uploadedFileFormal) {
+        const checkFile = helper.checkExtention(
+          uploadedFileFormal as any,
+          'file'
+        );
+        if (checkFile !== 'allowed') {
+          if (trx) await trx.rollback();
+          return response.failed(checkFile, 422, res);
+        }
+      }
+
+      if (uploadedFileMda) {
+        const checkFileMda = helper.checkExtention(
+          uploadedFileMda as any,
+          'file'
+        );
+        if (checkFileMda !== 'allowed') {
+          if (trx) await trx.rollback();
+          return response.failed(checkFileMda, 422, res);
+        }
+      }
+
       const studentExists = await Santri.findByPk(id_santri, {
         transaction: trx,
       });
@@ -196,44 +254,24 @@ export default class Controller {
         .toLowerCase()
         .replace(/\s+/g, '_');
 
-      let file_rapot: any = null;
-      if (req?.files && req?.files.file_rapot) {
-        const fileFormal = req?.files?.file_rapot;
-        const file = Array.isArray(fileFormal) ? fileFormal[0] : fileFormal;
-        const checkFile = helper.checkExtention(file, 'file');
-        if (checkFile !== 'allowed') {
-          if (trx) await trx.rollback();
-          return response.failed(checkFile, 422, res);
-        }
-
-        const extFormal = file.name.split('.').pop() || 'pdf';
-        file.name = `${santriName}_formal_${timestamp}.${extFormal}`;
+      if (uploadedFileFormal) {
+        const extFormal = uploadedFileFormal.name.split('.').pop() || 'pdf';
+        uploadedFileFormal.name = `${santriName}_formal_${timestamp}.${extFormal}`;
 
         file_rapot = await helper.upload(
-          file,
+          uploadedFileFormal,
           'rapot-santri',
           req?.user?.username || 'system',
           'local'
         );
       }
 
-      let file_rapot_mda: any = null;
-      if (req?.files && req?.files.file_rapot_mda) {
-        const fileMdaFormal = req?.files?.file_rapot_mda;
-        const fileMda = Array.isArray(fileMdaFormal)
-          ? fileMdaFormal[0]
-          : fileMdaFormal;
-        const checkFileMda = helper.checkExtention(fileMda, 'file');
-        if (checkFileMda != 'allowed') {
-          if (trx) await trx.rollback();
-          return response.failed(checkFileMda, 422, res);
-        }
-
-        const extMda = fileMda.name.split('.').pop() || 'pdf';
-        fileMda.name = `${santriName}_mda_${timestamp}.${extMda}`;
+      if (uploadedFileMda) {
+        const extMda = uploadedFileMda.name.split('.').pop() || 'pdf';
+        uploadedFileMda.name = `${santriName}_mda_${timestamp}.${extMda}`;
 
         file_rapot_mda = await helper.upload(
-          fileMda,
+          uploadedFileMda,
           'rapot-santri',
           req?.user?.username || 'system',
           'local'
@@ -296,7 +334,7 @@ export default class Controller {
     const trx = await Santri.sequelize?.transaction();
     try {
       const id: string = req?.params?.id || '';
-      const check = await repository.detail({ id_rapot: id });
+      const check = await repository.detail({ id_rapot: id }, trx);
       if (!check) {
         if (trx) await trx.rollback();
         return response.success(NOT_FOUND, null, res, false);
@@ -323,11 +361,69 @@ export default class Controller {
 
       fileDelete.forEach((fieldKey) => {
         if (fieldKey == 'file_rapot') {
-          payload.file_rapot = '';
+          payload.file_rapot = null;
         } else if (fieldKey == 'file_rapot_mda') {
           payload.file_rapot_mda = null;
         }
       });
+
+      const rawFileFormal = req?.files?.file_rapot;
+      const uploadedFileFormal = Array.isArray(rawFileFormal)
+        ? rawFileFormal[0]
+        : rawFileFormal;
+
+      const rawFileMda = req?.files?.file_rapot_mda;
+      const uploadedFileMda = Array.isArray(rawFileMda)
+        ? rawFileMda[0]
+        : rawFileMda;
+
+      const nextFileRapot = Object.prototype.hasOwnProperty.call(
+        payload,
+        'file_rapot'
+      )
+        ? normalizeFileValue(payload.file_rapot)
+        : normalizeFileValue(check.file_rapot);
+
+      const nextFileRapotMda = Object.prototype.hasOwnProperty.call(
+        payload,
+        'file_rapot_mda'
+      )
+        ? normalizeFileValue(payload.file_rapot_mda)
+        : normalizeFileValue(check.file_rapot_mda);
+
+      const willHaveFileRapot = Boolean(uploadedFileFormal || nextFileRapot);
+      const willHaveFileRapotMda = Boolean(uploadedFileMda || nextFileRapotMda);
+
+      if (!willHaveFileRapot && !willHaveFileRapotMda) {
+        if (trx) await trx.rollback();
+        return response.failed(
+          'Minimal salah satu file rapor (Kelas Formal / Kelas MDA) wajib diunggah',
+          422,
+          res
+        );
+      }
+
+      if (uploadedFileFormal) {
+        const checkFile = helper.checkExtention(
+          uploadedFileFormal as any,
+          'file'
+        );
+        if (checkFile !== 'allowed') {
+          if (trx) await trx.rollback();
+          return response.failed(checkFile, 422, res);
+        }
+      }
+
+      if (uploadedFileMda) {
+        const checkFileMda = helper.checkExtention(
+          uploadedFileMda as any,
+          'file'
+        );
+        if (checkFileMda !== 'allowed') {
+          if (trx) await trx.rollback();
+          return response.failed(checkFileMda, 422, res);
+        }
+      }
 
       let fullname = check.santri?.fullname || '';
       if (!fullname) {
@@ -341,45 +437,24 @@ export default class Controller {
       const timestamp = Date.now();
       const santriName = fullname.toLowerCase().replace(/\s+/g, '_');
 
-      if (req.files?.file_rapot) {
-        const uploadedFile = req.files.file_rapot;
-        const file = Array.isArray(uploadedFile)
-          ? uploadedFile[0]
-          : uploadedFile;
-        const checkFile = helper.checkExtention(file, 'file');
-        if (checkFile !== 'allowed') {
-          if (trx) await trx.rollback();
-          return response.failed(checkFile, 422, res);
-        }
+      if (uploadedFileFormal) {
+        const extFormal = uploadedFileFormal.name.split('.').pop() || 'pdf';
+        uploadedFileFormal.name = `${santriName}_formal_${timestamp}.${extFormal}`;
 
-        const extFormal = file.name.split('.').pop() || 'pdf';
-        file.name = `${santriName}_formal_${timestamp}.${extFormal}`;
-
-        const uploadedPath = await helper.upload(
-          file,
+        payload.file_rapot = await helper.upload(
+          uploadedFileFormal,
           'rapot-santri',
           req?.user?.username || 'system',
           'local'
         );
-        payload.file_rapot = uploadedPath;
       }
 
-      if (req?.files && req?.files.file_rapot_mda) {
-        const fileMdaFormal = req?.files?.file_rapot_mda;
-        const fileMda = Array.isArray(fileMdaFormal)
-          ? fileMdaFormal[0]
-          : fileMdaFormal;
-        const checkFileMda = helper.checkExtention(fileMda, 'file');
-        if (checkFileMda != 'allowed') {
-          if (trx) await trx.rollback();
-          return response.failed(checkFileMda, 422, res);
-        }
-
-        const extMda = fileMda.name.split('.').pop() || 'pdf';
-        fileMda.name = `${santriName}_mda_${timestamp}.${extMda}`;
+      if (uploadedFileMda) {
+        const extMda = uploadedFileMda.name.split('.').pop() || 'pdf';
+        uploadedFileMda.name = `${santriName}_mda_${timestamp}.${extMda}`;
 
         payload.file_rapot_mda = await helper.upload(
-          fileMda,
+          uploadedFileMda,
           'rapot-santri',
           req?.user?.username || 'system',
           'local'
