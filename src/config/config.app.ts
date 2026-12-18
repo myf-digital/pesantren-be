@@ -19,7 +19,7 @@ export function initializeApp(data: any) {
     appEnv: data?.appEnv || 'development',
     port: data?.port || 5000,
     assetType: data?.assetType || 'local',
-    baseDomain: data?.baseDomain || 'myf.digital',
+    baseDomain: data?.baseDomain || 'myfdigital.com',
     baseUrlFe: data?.baseUrlFe || 'http://localhost:3000',
   };
 

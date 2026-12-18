@@ -266,6 +266,14 @@ export default class Controller {
     );
   }
 
+  public notFound(req: Request, res: Response) {
+    return response.failed(
+      `Route ${req.method} ${req.path} not found`,
+      404,
+      res
+    );
+  }
+
   public async navigation(req: Request, res: Response) {
     try {
       let navigation: any;
